@@ -145,13 +145,54 @@ fn next(n: usize) -> Result<usize> {
 }
 
 fn link(events: &mut [Event<'_>]) -> Result<Vec<usize>> {
-    // Only independent roots are supported in this first vertical slice.
-    for event in events.iter().rev() {
-        if event.depth != 0 {
-            return Err(Error::data("E_ORPHAN", next(event.id)?));
+    // The chain holds positions of still-open completions, one per depth.
+    // Truncating also prevents stale parents from crossing root boundaries.
+    let mut chain: Vec<usize> = Vec::with_capacity(MAX_DEPTH + 1);
+    for index in (0..events.len()).rev() {
+        let child = events.get(index).ok_or(Error::INTERNAL)?;
+        let line = next(child.id)?;
+        chain.truncate(child.depth);
+        if chain.len() != child.depth {
+            return Err(Error::data("E_ORPHAN", line));
         }
+        if let Some(&position) = chain.last() {
+            let timing = child.timing;
+            let parent = events.get_mut(position).ok_or(Error::INTERNAL)?;
+            let parent_id = parent.id;
+            let total = parent
+                .timing
+                .as_mut()
+                .ok_or_else(|| Error::data("E_CACHE_PARENT", line))?;
+            if let Some(t) = timing {
+                // Each direct timed child contributes its original inclusive
+                // once. Its own children can still change its gap later.
+                total.gap_us = total
+                    .gap_us
+                    .checked_sub(t.inclusive_us)
+                    .ok_or(Error::INTERNAL)?;
+            }
+            events.get_mut(index).ok_or(Error::INTERNAL)?.parent = Some(parent_id);
+        }
+        chain.push(index);
     }
-    Ok((0..events.len()).collect())
+
+    // Bucket positions in increasing ID order. Bucket 0 holds the roots;
+    // all other buckets are keyed by the parent's one-based ID.
+    let mut children = vec![Vec::new(); next(events.len())?];
+    for (index, event) in events.iter().enumerate() {
+        children
+            .get_mut(event.parent.unwrap_or(0))
+            .ok_or(Error::INTERNAL)?
+            .push(index);
+    }
+    let mut pending: Vec<_> = children[0].iter().rev().copied().collect();
+    let mut preorder = Vec::with_capacity(events.len());
+    while let Some(index) = pending.pop() {
+        preorder.push(index);
+        let siblings = children.get(next(index)?).ok_or(Error::INTERNAL)?;
+        pending.extend(siblings.iter().rev().copied());
+    }
+    Ok(preorder)
 }
 
 fn add(sum: &mut Option<i64>, value: i64) -> Result<()> {
