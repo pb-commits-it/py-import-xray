@@ -1,0 +1,19 @@
+py-import-xray/1 cpy314-post/1 us
+process_us=unknown coverage=unknown critical_path=unknown
+timed=7 cached=1 self_sum_us=340 root_inclusive_sum_us=340 gap_rows=0
+id kind self inclusive gap tree
+6 timed 50 300 0 cli
+2 timed 60 100 0   cli.config
+1 timed 40 40 0     shared
+5 timed 30 150 0   cli.render
+3 cached - - -     shared
+4 timed 120 120 0     _accel
+8 timed 15 40 0 report
+7 timed 25 25 0   _accel
+self_sum timed cached name
+145 2 0 _accel
+60 1 0 cli.config
+50 1 0 cli
+40 1 1 shared
+30 1 0 cli.render
+15 1 0 report

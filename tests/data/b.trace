@@ -1,0 +1,9 @@
+import time: self [us] | cumulative | imported package
+import time:        40 |         40 |     shared
+import time:        60 |        100 |   cli.config
+import time:    cached |     cached |     shared
+import time:      9120 |       9120 |     _accel
+import time:        30 |       9150 |   cli.render
+import time:        50 |       9300 | cli
+import time:        25 |         25 |   _accel
+import time:        15 |         40 | report
