@@ -131,3 +131,7 @@ the reader runs. On the reference Linux build, closed stdin looks like EOF
 (exit 0), and closed stderr can lose a diagnostic without changing status.
 The Linux integration tests use actual closures via `/bin/bash`, a directory
 as input and `/dev/full` as output. Only the test harness sets these up.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
