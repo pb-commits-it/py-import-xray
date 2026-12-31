@@ -63,10 +63,10 @@ require_oid40_var() {
 verify_advisory_db_pins() {
   local phase="$1"
   local db_real db_top head_oid tree_oid db_status
-  db_real="$(cd "$RUSTSEC_ADVISORY_DB" && pwd -P)"
+  db_real="$(CDPATH='' cd -- "$RUSTSEC_ADVISORY_DB" && pwd -P)"
   db_top="$(git --no-optional-locks --no-replace-objects -C "$RUSTSEC_ADVISORY_DB" rev-parse --show-toplevel 2>/dev/null || true)"
   [ -n "$db_top" ] || die "RUSTSEC_ADVISORY_DB is not a valid git repository ($phase)"
-  db_top="$(cd "$db_top" && pwd -P)"
+  db_top="$(CDPATH='' cd -- "$db_top" && pwd -P)"
   [ "$db_top" = "$db_real" ] \
     || die "RUSTSEC_ADVISORY_DB ($db_real) does not match its git toplevel ($db_top) ($phase)"
   head_oid="$(git --no-optional-locks --no-replace-objects -C "$RUSTSEC_ADVISORY_DB" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
@@ -79,15 +79,15 @@ verify_advisory_db_pins() {
   [ -z "$db_status" ] || die "RUSTSEC_ADVISORY_DB working tree is not clean ($phase)"
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)"
 
 GIT_TOP="$(git --no-optional-locks --no-replace-objects -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$GIT_TOP" ] || die "not a git repository: $REPO_ROOT"
-GIT_TOP="$(cd "$GIT_TOP" && pwd -P)"
+GIT_TOP="$(CDPATH='' cd -- "$GIT_TOP" && pwd -P)"
 [ "$GIT_TOP" = "$REPO_ROOT" ] || die "script parent ($REPO_ROOT) does not match git toplevel ($GIT_TOP)"
 
-for req_file in Cargo.toml Cargo.lock src/main.rs; do
+for req_file in Cargo.toml Cargo.lock src/main.rs src/lib.rs examples/bench.rs; do
   [ -f "$REPO_ROOT/$req_file" ] || die "missing required file: $req_file"
 done
 
@@ -109,7 +109,7 @@ read -r PRE_LOCK_SHA _ < <(sha256sum -- "$REPO_ROOT/Cargo.lock")
 
 TMP_BASE="${TMPDIR:-/tmp}"
 [ -d "$TMP_BASE" ] || die "temporary base directory does not exist: $TMP_BASE"
-TMP_BASE="$(cd "$TMP_BASE" && pwd -P)"
+TMP_BASE="$(CDPATH='' cd -- "$TMP_BASE" && pwd -P)"
 case "$TMP_BASE" in
   "$REPO_ROOT"|"$REPO_ROOT"/*)
     die "TMPDIR must reside outside repository root: $TMP_BASE"
@@ -117,7 +117,7 @@ case "$TMP_BASE" in
 esac
 
 WORKDIR="$(mktemp -d "$TMP_BASE/py-import-xray-security.XXXXXX")"
-WORKDIR="$(cd "$WORKDIR" && pwd -P)"
+WORKDIR="$(CDPATH='' cd -- "$WORKDIR" && pwd -P)"
 cleanup() {
   chmod -R u+w -- "$WORKDIR" 2>/dev/null || true
   rm -rf -- "$WORKDIR"
@@ -281,7 +281,7 @@ printf 'security.sh: gitleaks git PASS (scanned=%s diff-bearing commits of %s to
 # Copy non-.git working tree entries into isolated temp directory for dir scan.
 mkdir -p "$WORKDIR/wt"
 while IFS= read -r -d '' entry; do
-  base="$(basename "$entry")"
+  base="$(basename -- "$entry")"
   [ "$base" = ".git" ] && continue
   cp -a -- "$entry" "$WORKDIR/wt/"
 done < <(find "$REPO_ROOT" -mindepth 1 -maxdepth 1 -print0)
@@ -327,7 +327,23 @@ printf 'security.sh: gitleaks dir PASS (files=%s, wt_bytes=%s, scanned_bytes=%s)
 # Stage 2: Offline zero-external-dependency and safety-boundary invariants.
 printf 'security.sh: [2/3] zero-dependency and safety-boundary invariants\n'
 
-awk '
+PKG_VERSION="$(awk '
+  /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+  /^[[:space:]]*\[[[:space:]]*package[[:space:]]*\][[:space:]]*(#.*)?$/ { in_pkg = 1; next }
+  /^[[:space:]]*\[/ { in_pkg = 0; next }
+  in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*(#.*)?$/ {
+    val = $0
+    sub(/^[^"]*"/, "", val)
+    sub(/".*$/, "", val)
+    print val
+    count++
+  }
+  END { if (count != 1) exit 1 }
+' "$REPO_ROOT/Cargo.toml")" || die "failed extracting unique [package] version from Cargo.toml"
+[[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || die "unexpected [package] version in Cargo.toml: $PKG_VERSION"
+
+awk -v want_ver="$PKG_VERSION" '
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
   /^[[:space:]]*\[\[[[:space:]]*package[[:space:]]*\]\][[:space:]]*(#.*)?$/ {
     pkg_count++
@@ -351,8 +367,15 @@ awk '
     bad_fields++
     next
   }
-  in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"0\.1\.0"[[:space:]]*(#.*)?$/ {
-    ver_ok++
+  in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*(#.*)?$/ {
+    val = $0
+    sub(/^[^"]*"/, "", val)
+    sub(/".*$/, "", val)
+    if (val == want_ver) {
+      ver_ok++
+    } else {
+      bad_fields++
+    }
     next
   }
   in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
@@ -364,7 +387,7 @@ awk '
       exit 1
     }
   }
-' "$REPO_ROOT/Cargo.lock" || die "Cargo.lock failed single-root-package zero-dependency invariant"
+' "$REPO_ROOT/Cargo.lock" || die "Cargo.lock failed single-root-package zero-dependency invariant (expected version $PKG_VERSION)"
 
 awk '
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
@@ -416,14 +439,16 @@ awk '
 build_rs_found="$(find "$REPO_ROOT" -path "$REPO_ROOT/.git" -prune -o -name 'build.rs' -print)"
 [ -z "$build_rs_found" ] || die "prohibited build.rs present: $build_rs_found"
 
-awk '
-  /^[[:space:]]*$/ { next }
-  /^[[:space:]]*\/\// { next }
-  /^#!\[forbid\(unsafe_code\)\]$/ { found = 1; exit 0 }
-  /^#!\[/ { next }
-  { exit 1 }
-  END { if (!found) exit 1 }
-' "$REPO_ROOT/src/main.rs" || die "src/main.rs missing crate-root #![forbid(unsafe_code)]"
+for crate_root in src/main.rs src/lib.rs examples/bench.rs; do
+  awk '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*\/\// { next }
+    /^#!\[forbid\(unsafe_code\)\]$/ { found = 1; exit 0 }
+    /^#!\[/ { next }
+    { exit 1 }
+    END { if (!found) exit 1 }
+  ' "$REPO_ROOT/$crate_root" || die "$crate_root missing crate-root #![forbid(unsafe_code)]"
+done
 
 rs_count=0
 while IFS= read -r -d '' rs_file; do
@@ -444,10 +469,11 @@ while IFS= read -r -d '' rs_file; do
   elif [ "$grep_rc" -ne 1 ]; then
     die "error checking unsafe keyword in $rs_file"
   fi
-done < <(find "$REPO_ROOT/src" -type f -name '*.rs' -print0)
+done < <(find "$REPO_ROOT/src" "$REPO_ROOT/examples" -type f -name '*.rs' -print0)
 
-(( rs_count >= 1 )) || die "no Rust source files found under src/"
-printf 'security.sh: invariants PASS (Cargo.lock=1 root pkg, Cargo.toml=0 deps/publish=false, build.rs=none, src_rs=%s forbid(unsafe_code))\n' "$rs_count"
+(( rs_count >= 1 )) || die "no Rust source files found under src/ or examples/"
+printf 'security.sh: invariants PASS (Cargo.lock=1 root pkg v%s, Cargo.toml=0 deps/publish=false, build.rs=none, rs=%s forbid(unsafe_code))\n' \
+  "$PKG_VERSION" "$rs_count"
 
 # Stage 3: Pinned offline cargo-audit against read-only RustSec advisory-db snapshot.
 printf 'security.sh: [3/3] pinned offline cargo-audit\n'

@@ -21,6 +21,7 @@ py-import-xray: offline Python import-time trace analyzer
 
 Usage:
   py-import-xray --help
+  py-import-xray --version
   py-import-xray -h | help [report|diff|analyze|check|export]
   py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] [LIMIT_FLAGS] < trace
   py-import-xray diff [--json] [--format <fmt>] [--min-delta-us <N>] [LIMIT_FLAGS] <base> <cand>
@@ -335,6 +336,15 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
         "--help" => {
             if raw_args.len() == 1 {
                 Ok(Action::Print(FROZEN_USAGE.to_owned()))
+            } else {
+                Err(Error::global(2, "E_USAGE"))
+            }
+        }
+        "--version" => {
+            if raw_args.len() == 1 {
+                Ok(Action::Print(
+                    concat!("py-import-xray ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
+                ))
             } else {
                 Err(Error::global(2, "E_USAGE"))
             }
