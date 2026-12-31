@@ -1,20 +1,12 @@
+use crate::limits::{
+    Limits, V1_MAX_BYTES, V1_MAX_DEPTH, V1_MAX_LINE_BYTES, V1_MAX_NAME_BYTES, V1_MAX_NODES,
+};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
+use std::io::{self, BufRead};
 
 const HEADER: &str = "import time: self [us] | cumulative | imported package";
 const PREFIX: &[u8] = b"import time:";
-
-pub const V1_MAX_BYTES: usize = 262_144;
-pub const V1_MAX_ROWS: usize = 2_048;
-pub const V1_MAX_LINE: usize = 512;
-pub const V1_MAX_DEPTH: usize = 32;
-pub const V1_MAX_NAME: usize = 128;
-
-pub const V2_MAX_BYTES: usize = 16_777_216;
-pub const V2_MAX_ROWS: usize = 65_536;
-pub const V2_MAX_LINE: usize = 4_096;
-pub const V2_MAX_DEPTH: usize = 256;
-pub const V2_MAX_NAME: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
@@ -47,13 +39,6 @@ impl FormatArg {
             _ => None,
         }
     }
-
-    pub const fn default_max_bytes(self) -> usize {
-        match self {
-            Self::Cpy314Post => V1_MAX_BYTES,
-            Self::Cpy3ImportTime | Self::Auto => V2_MAX_BYTES,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,13 +48,13 @@ pub struct Timing {
     pub gap_us: i64,
 }
 
-#[derive(Debug)]
-pub struct Event<'a> {
+#[derive(Debug, Clone)]
+pub struct Event {
     pub id: usize,
     pub line: usize,
     pub parent: Option<usize>,
     pub depth: usize,
-    pub name: &'a str,
+    pub name_id: u32,
     pub timing: Option<Timing>,
 }
 
@@ -81,15 +66,45 @@ pub struct Counts {
 }
 
 #[derive(Debug)]
-pub struct Trace<'a> {
+pub struct Trace {
     pub dialect: Dialect,
     pub noise_lines_skipped: usize,
-    pub events: Vec<Event<'a>>,
+    pub pool: Vec<String>,
+    pub events: Vec<Event>,
     pub preorder: Vec<usize>, // zero-based positions in events
-    pub names: Vec<(&'a str, Counts)>,
+    pub names: Vec<(u32, Counts)>,
     pub totals: Counts,
     pub root_sum_us: Option<i64>,
     pub gap_rows: usize,
+}
+
+impl Trace {
+    pub fn name(&self, name_id: u32) -> &str {
+        self.pool.get(name_id as usize).map_or("", String::as_str)
+    }
+
+    pub fn event_name(&self, event: &Event) -> &str {
+        self.name(event.name_id)
+    }
+}
+
+#[derive(Default)]
+struct NamePool {
+    names: Vec<String>,
+    index: BTreeMap<String, u32>,
+}
+
+impl NamePool {
+    fn intern(&mut self, s: &str) -> Result<u32> {
+        if let Some(&id) = self.index.get(s) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.names.len()).map_err(|_| Error::INTERNAL)?;
+        let owned = s.to_owned();
+        self.names.push(owned.clone());
+        self.index.insert(owned, id);
+        Ok(id)
+    }
 }
 
 fn decimal(s: &str) -> bool {
@@ -139,13 +154,31 @@ fn cpy3_component(s: &str) -> bool {
 }
 
 fn find_prefix(haystack: &[u8]) -> Option<usize> {
+    if haystack.starts_with(PREFIX) {
+        return Some(0);
+    }
     if haystack.len() < PREFIX.len() {
         return None;
     }
     haystack.windows(PREFIX.len()).position(|w| w == PREFIX)
 }
 
-fn parse_v1_row(text: &str, line: usize, id: usize) -> Result<Event<'_>> {
+fn next(n: usize) -> Result<usize> {
+    n.checked_add(1).ok_or(Error::INTERNAL)
+}
+
+struct ParsedRow<'a> {
+    depth: usize,
+    name: &'a str,
+    timing: Option<Timing>,
+}
+
+fn parse_v1_row(
+    text: &str,
+    line: usize,
+    max_depth: usize,
+    max_name_bytes: usize,
+) -> Result<ParsedRow<'_>> {
     let malformed = || Error::data("E_ROW", line);
     let fields = text.strip_prefix("import time: ").ok_or_else(malformed)?;
     let (first, rest) = fields.split_once(" | ").ok_or_else(malformed)?;
@@ -165,26 +198,28 @@ fn parse_v1_row(text: &str, line: usize, id: usize) -> Result<Event<'_>> {
         return Err(Error::data("E_INDENT", line));
     }
     let depth = spaces / 2;
-    if depth > V1_MAX_DEPTH {
+    if depth > max_depth {
         return Err(Error::limit("E_DEPTH", line));
     }
-    if name.len() > V1_MAX_NAME {
+    if name.len() > max_name_bytes {
         return Err(Error::limit("E_NAME_SIZE", line));
     }
     if !name.split('.').all(v1_identifier) {
         return Err(Error::data("E_NAME", line));
     }
-    Ok(Event {
-        id,
-        line,
-        parent: None,
+    Ok(ParsedRow {
         depth,
         name,
         timing,
     })
 }
 
-fn parse_cpy3_row(text: &str, line: usize, id: usize, allow_cached: bool) -> Result<Event<'_>> {
+fn parse_cpy3_row(
+    text: &str,
+    line: usize,
+    allow_cached: bool,
+    limits: Limits,
+) -> Result<ParsedRow<'_>> {
     let malformed = || Error::data("E_ROW", line);
     let fields = text.strip_prefix("import time: ").ok_or_else(malformed)?;
     let (first, rest) = fields.split_once(" | ").ok_or_else(malformed)?;
@@ -204,208 +239,345 @@ fn parse_cpy3_row(text: &str, line: usize, id: usize, allow_cached: bool) -> Res
         return Err(Error::data("E_INDENT", line));
     }
     let depth = spaces / 2;
-    if depth > V2_MAX_DEPTH {
+    if depth > limits.max_depth {
         return Err(Error::limit("E_DEPTH", line));
     }
-    if name.len() > V2_MAX_NAME {
+    if name.len() > limits.max_name_bytes {
         return Err(Error::limit("E_NAME_SIZE", line));
     }
     if name.is_empty() || !name.split('.').all(cpy3_component) {
         return Err(Error::data("E_NAME", line));
     }
-    Ok(Event {
-        id,
-        line,
-        parent: None,
+    Ok(ParsedRow {
         depth,
         name,
         timing,
     })
 }
 
-fn check_v1_line(index: usize, raw: &[u8]) -> Result<()> {
-    let line = next(index)?;
-    if index > V1_MAX_ROWS {
+fn check_v1_line_bytes(
+    line_index: usize,
+    raw_without_lf: &[u8],
+    terminated: bool,
+    max_nodes: usize,
+    max_line_bytes: usize,
+    max_depth: usize,
+    max_name_bytes: usize,
+) -> Result<()> {
+    let line = next(line_index)?;
+    if line_index > max_nodes {
         return Err(Error::limit("E_ROWS", line));
     }
-    let terminated = raw.strip_suffix(b"\n");
-    if terminated.unwrap_or(raw).len() > V1_MAX_LINE {
+    if raw_without_lf.len() > max_line_bytes {
         return Err(Error::limit("E_LINE", line));
     }
-    let bytes = terminated.ok_or_else(|| Error::data("E_TRUNCATED", line))?;
-    if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+    if !terminated {
+        return Err(Error::data("E_TRUNCATED", line));
+    }
+    if !raw_without_lf.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err(Error::data("E_BYTE", line));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::INTERNAL)?;
+    let text = std::str::from_utf8(raw_without_lf).map_err(|_| Error::INTERNAL)?;
     if (line == 1) != (text == HEADER) {
         return Err(Error::data("E_HEADER", line));
     }
     if line != 1 {
-        let id = line.checked_sub(1).ok_or(Error::INTERNAL)?;
-        let _ = parse_v1_row(text, line, id)?;
+        let _ = parse_v1_row(text, line, max_depth, max_name_bytes)?;
     }
     Ok(())
 }
 
-fn lex_v1(input: &[u8]) -> Result<(Dialect, usize, Vec<Event<'_>>)> {
-    if input.len() > V1_MAX_BYTES {
-        return Err(Error::limit("E_BYTES", 0));
+struct StreamLexer {
+    format: FormatArg,
+    limits: Limits,
+    v1_max_bytes: usize,
+    v1_max_nodes: usize,
+    v1_max_line_bytes: usize,
+    v1_max_depth: usize,
+    v1_max_name_bytes: usize,
+    line_index: usize,
+    header_seen: bool,
+    header_line: usize,
+    noise_lines_skipped: usize,
+    saw_cached: bool,
+    first_non_v1_err: Option<Error>,
+    first_err: Option<Error>,
+    pool: NamePool,
+    events: Vec<Event>,
+}
+
+impl StreamLexer {
+    fn new(format: FormatArg, limits: Limits) -> Self {
+        Self {
+            format,
+            limits,
+            v1_max_bytes: limits.max_bytes.min(V1_MAX_BYTES),
+            v1_max_nodes: limits.max_nodes.min(V1_MAX_NODES),
+            v1_max_line_bytes: limits.max_line_bytes.min(V1_MAX_LINE_BYTES),
+            v1_max_depth: limits.max_depth.min(V1_MAX_DEPTH),
+            v1_max_name_bytes: limits.max_name_bytes.min(V1_MAX_NAME_BYTES),
+            line_index: 0,
+            header_seen: false,
+            header_line: 0,
+            noise_lines_skipped: 0,
+            saw_cached: false,
+            first_non_v1_err: None,
+            first_err: None,
+            pool: NamePool::default(),
+            events: Vec::new(),
+        }
     }
-    if input.is_empty() {
-        return Err(Error::data("E_HEADER", 1));
+
+    fn record_line_overflow(&mut self) {
+        if self.first_err.is_some() {
+            return;
+        }
+        let Ok(line) = next(self.line_index) else {
+            self.first_err = Some(Error::INTERNAL);
+            return;
+        };
+        match self.format {
+            FormatArg::Cpy314Post => {
+                if self.line_index > self.limits.max_nodes {
+                    self.first_err = Some(Error::limit("E_ROWS", line));
+                } else {
+                    self.first_err = Some(Error::limit("E_LINE", line));
+                }
+            }
+            FormatArg::Cpy3ImportTime => {
+                self.first_err = Some(Error::limit("E_LINE", line));
+            }
+            FormatArg::Auto => {
+                if self.first_non_v1_err.is_none() {
+                    if self.line_index > self.v1_max_nodes {
+                        self.first_non_v1_err = Some(Error::limit("E_ROWS", line));
+                    } else {
+                        self.first_non_v1_err = Some(Error::limit("E_LINE", line));
+                    }
+                }
+                self.first_err = Some(Error::limit("E_LINE", line));
+            }
+        }
     }
-    let mut events = Vec::new();
-    for (index, raw) in input.split_inclusive(|&b| b == b'\n').enumerate() {
-        let line = next(index)?;
-        if index > V1_MAX_ROWS {
+
+    fn process_line(&mut self, raw_without_lf: &[u8], terminated: bool) {
+        if self.first_err.is_some() {
+            return;
+        }
+        let idx = self.line_index;
+        let Ok(line) = next(idx) else {
+            self.first_err = Some(Error::INTERNAL);
+            return;
+        };
+        self.line_index = line;
+
+        match self.format {
+            FormatArg::Cpy314Post => {
+                if let Err(err) = self.process_v1_line(idx, line, raw_without_lf, terminated) {
+                    self.first_err = Some(err);
+                }
+            }
+            FormatArg::Cpy3ImportTime => {
+                if let Err(err) = self.process_cpy3_line(line, raw_without_lf, terminated, false) {
+                    self.first_err = Some(err);
+                }
+            }
+            FormatArg::Auto => {
+                if self.first_non_v1_err.is_none() {
+                    if let Err(v1_err) = check_v1_line_bytes(
+                        idx,
+                        raw_without_lf,
+                        terminated,
+                        self.v1_max_nodes,
+                        self.v1_max_line_bytes,
+                        self.v1_max_depth,
+                        self.v1_max_name_bytes,
+                    ) {
+                        self.first_non_v1_err = Some(v1_err);
+                    }
+                }
+                if let Err(err) = self.process_cpy3_line(line, raw_without_lf, terminated, true) {
+                    self.first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    fn process_v1_line(
+        &mut self,
+        index: usize,
+        line: usize,
+        raw_without_lf: &[u8],
+        terminated: bool,
+    ) -> Result<()> {
+        if index > self.limits.max_nodes {
             return Err(Error::limit("E_ROWS", line));
         }
-        let terminated = raw.strip_suffix(b"\n");
-        if terminated.unwrap_or(raw).len() > V1_MAX_LINE {
+        if raw_without_lf.len() > self.limits.max_line_bytes {
             return Err(Error::limit("E_LINE", line));
         }
-        let bytes = terminated.ok_or_else(|| Error::data("E_TRUNCATED", line))?;
-        if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        if !terminated {
+            return Err(Error::data("E_TRUNCATED", line));
+        }
+        if !raw_without_lf.iter().all(|b| (0x20..=0x7e).contains(b)) {
             return Err(Error::data("E_BYTE", line));
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::INTERNAL)?;
+        let text = std::str::from_utf8(raw_without_lf).map_err(|_| Error::INTERNAL)?;
         if (line == 1) != (text == HEADER) {
             return Err(Error::data("E_HEADER", line));
         }
-        if line != 1 {
-            let id = line.checked_sub(1).ok_or(Error::INTERNAL)?;
-            events.push(parse_v1_row(text, line, id)?);
+        if line == 1 {
+            self.header_seen = true;
+            self.header_line = 1;
+            return Ok(());
         }
+        let parsed = parse_v1_row(
+            text,
+            line,
+            self.limits.max_depth,
+            self.limits.max_name_bytes,
+        )?;
+        let id = line.checked_sub(1).ok_or(Error::INTERNAL)?;
+        let name_id = self.pool.intern(parsed.name)?;
+        self.events.push(Event {
+            id,
+            line,
+            parent: None,
+            depth: parsed.depth,
+            name_id,
+            timing: parsed.timing,
+        });
+        Ok(())
     }
-    if events.is_empty() {
-        return Err(Error::data("E_EMPTY", 2));
-    }
-    Ok((Dialect::Cpy314Post, 0, events))
-}
 
-fn lex_cpy3_or_auto(input: &[u8], auto: bool) -> Result<(Dialect, usize, Vec<Event<'_>>)> {
-    if input.len() > V2_MAX_BYTES {
-        return Err(Error::limit("E_BYTES", 0));
-    }
-    if input.is_empty() {
-        return Err(Error::data("E_HEADER", 1));
-    }
-
-    let v1_bytes_exceeded = auto && input.len() > V1_MAX_BYTES;
-    let mut first_non_v1_err: Option<Error> = None;
-    let mut saw_cached = false;
-
-    let mut header_seen = false;
-    let mut header_line: usize = 0;
-    let mut noise_lines_skipped: usize = 0;
-    let mut events = Vec::new();
-
-    for (index, raw) in input.split_inclusive(|&b| b == b'\n').enumerate() {
-        let line = next(index)?;
-        if auto && first_non_v1_err.is_none() {
-            if let Err(err) = check_v1_line(index, raw) {
-                first_non_v1_err = Some(err);
-            }
-        }
-
-        let terminated = raw.strip_suffix(b"\n");
-        let content = match terminated {
-            Some(b) => b.strip_suffix(b"\r").unwrap_or(b),
-            None => raw,
+    fn process_cpy3_line(
+        &mut self,
+        line: usize,
+        raw_without_lf: &[u8],
+        terminated: bool,
+        allow_cached: bool,
+    ) -> Result<()> {
+        let content = if terminated {
+            raw_without_lf.strip_suffix(b"\r").unwrap_or(raw_without_lf)
+        } else {
+            raw_without_lf
         };
-
-        let line_result: Result<()> = (|| {
-            if content.len() > V2_MAX_LINE {
-                return Err(Error::limit("E_LINE", line));
-            }
-            if terminated.is_none() {
-                return Err(Error::data("E_TRUNCATED", line));
-            }
-            if content.contains(&0) {
-                return Err(Error::data("E_BYTE", line));
-            }
-
-            match find_prefix(content) {
-                Some(pos) if pos > 0 => {
-                    return Err(Error::data("E_ROW", line));
+        if content.len() > self.limits.max_line_bytes {
+            return Err(Error::limit("E_LINE", line));
+        }
+        if !terminated {
+            return Err(Error::data("E_TRUNCATED", line));
+        }
+        match find_prefix(content) {
+            Some(0) => {
+                if !content.iter().all(|b| (0x20..=0x7e).contains(b)) {
+                    return Err(Error::data("E_BYTE", line));
                 }
-                None => {
-                    if content.contains(&b'\r') || std::str::from_utf8(content).is_err() {
-                        return Err(Error::data("E_BYTE", line));
+                let text = std::str::from_utf8(content).map_err(|_| Error::INTERNAL)?;
+                if text == HEADER {
+                    if self.header_seen {
+                        return Err(Error::data("E_HEADER", line));
                     }
-                    noise_lines_skipped = next(noise_lines_skipped)?;
-                }
-                Some(_) => {
-                    if !content.iter().all(|b| (0x20..=0x7e).contains(b)) {
-                        return Err(Error::data("E_BYTE", line));
+                    self.header_seen = true;
+                    self.header_line = line;
+                } else {
+                    if !self.header_seen {
+                        return Err(Error::data("E_HEADER", line));
                     }
-                    let text = std::str::from_utf8(content).map_err(|_| Error::INTERNAL)?;
-                    if text == HEADER {
-                        if header_seen {
-                            return Err(Error::data("E_HEADER", line));
-                        }
-                        header_seen = true;
-                        header_line = line;
-                    } else {
-                        if !header_seen {
-                            return Err(Error::data("E_HEADER", line));
-                        }
-                        if events.len() == V2_MAX_ROWS {
-                            return Err(Error::limit("E_ROWS", line));
-                        }
-                        let id = next(events.len())?;
-                        let event = parse_cpy3_row(text, line, id, auto)?;
-                        if event.timing.is_none() {
-                            saw_cached = true;
-                        }
-                        events.push(event);
+                    if self.events.len() == self.limits.max_nodes {
+                        return Err(Error::limit("E_ROWS", line));
                     }
+                    let parsed = parse_cpy3_row(text, line, allow_cached, self.limits)?;
+                    if parsed.timing.is_none() {
+                        self.saw_cached = true;
+                    }
+                    let id = next(self.events.len())?;
+                    let name_id = self.pool.intern(parsed.name)?;
+                    self.events.push(Event {
+                        id,
+                        line,
+                        parent: None,
+                        depth: parsed.depth,
+                        name_id,
+                        timing: parsed.timing,
+                    });
                 }
             }
-            Ok(())
-        })();
+            Some(_) => {
+                if content.contains(&0) {
+                    return Err(Error::data("E_BYTE", line));
+                }
+                return Err(Error::data("E_ROW", line));
+            }
+            None => {
+                if content.contains(&0)
+                    || content.contains(&b'\r')
+                    || std::str::from_utf8(content).is_err()
+                {
+                    return Err(Error::data("E_BYTE", line));
+                }
+                self.noise_lines_skipped = next(self.noise_lines_skipped)?;
+            }
+        }
+        Ok(())
+    }
 
-        if let Err(err) = line_result {
-            if auto && saw_cached {
+    fn finish(self, total_bytes: usize) -> Result<(Dialect, usize, Vec<String>, Vec<Event>)> {
+        let v1_bytes_exceeded = self.format == FormatArg::Auto && total_bytes > self.v1_max_bytes;
+
+        if let Some(err) = self.first_err {
+            if self.format == FormatArg::Auto && self.saw_cached {
                 if v1_bytes_exceeded {
                     return Err(Error::limit("E_BYTES", 0));
                 }
-                if let Some(v1_err) = first_non_v1_err {
+                if let Some(v1_err) = self.first_non_v1_err {
                     return Err(v1_err);
                 }
             }
             return Err(err);
         }
-    }
 
-    if !header_seen {
-        return Err(Error::data("E_HEADER", 1));
-    }
-    if events.is_empty() {
-        return Err(Error::data("E_EMPTY", next(header_line)?));
-    }
-
-    if auto && saw_cached {
-        if v1_bytes_exceeded {
-            return Err(Error::limit("E_BYTES", 0));
+        if total_bytes == 0 || !self.header_seen {
+            return Err(Error::data("E_HEADER", 1));
         }
-        if let Some(v1_err) = first_non_v1_err {
-            return Err(v1_err);
+        if self.events.is_empty() {
+            return Err(Error::data("E_EMPTY", next(self.header_line)?));
         }
-        return Ok((Dialect::Cpy314Post, 0, events));
-    }
 
-    Ok((Dialect::Cpy3ImportTime, noise_lines_skipped, events))
+        match self.format {
+            FormatArg::Cpy314Post => Ok((Dialect::Cpy314Post, 0, self.pool.names, self.events)),
+            FormatArg::Cpy3ImportTime => Ok((
+                Dialect::Cpy3ImportTime,
+                self.noise_lines_skipped,
+                self.pool.names,
+                self.events,
+            )),
+            FormatArg::Auto => {
+                if self.saw_cached {
+                    if v1_bytes_exceeded {
+                        return Err(Error::limit("E_BYTES", 0));
+                    }
+                    if let Some(v1_err) = self.first_non_v1_err {
+                        return Err(v1_err);
+                    }
+                    Ok((Dialect::Cpy314Post, 0, self.pool.names, self.events))
+                } else {
+                    Ok((
+                        Dialect::Cpy3ImportTime,
+                        self.noise_lines_skipped,
+                        self.pool.names,
+                        self.events,
+                    ))
+                }
+            }
+        }
+    }
 }
 
-fn next(n: usize) -> Result<usize> {
-    n.checked_add(1).ok_or(Error::INTERNAL)
-}
-
-fn link(events: &mut [Event<'_>]) -> Result<Vec<usize>> {
+fn link(events: &mut [Event]) -> Result<Vec<usize>> {
     // The chain holds positions of still-open completions, one per depth.
     // Truncating also prevents stale parents from crossing root boundaries.
-    let mut chain: Vec<usize> = Vec::with_capacity(V1_MAX_DEPTH + 1);
+    let mut chain: Vec<usize> = Vec::with_capacity(64);
     for index in (0..events.len()).rev() {
         let child = events.get(index).ok_or(Error::INTERNAL)?;
         let line = child.line;
@@ -470,25 +642,98 @@ impl Counts {
     }
 }
 
-pub fn parse(input: &[u8]) -> Result<Trace<'_>> {
-    parse_with_format(input, FormatArg::Cpy314Post)
-}
+/// Streaming bounded parser enforcing byte limits before lexical/structural errors,
+/// O(max_line_bytes) per-line buffering, and O(1)-memory draining once an error occurs.
+pub fn parse_reader<R: BufRead>(mut reader: R, format: FormatArg, limits: Limits) -> Result<Trace> {
+    let limits = limits.validate_for_format(format)?;
+    let mut lexer = StreamLexer::new(format, limits);
 
-pub fn parse_with_format(input: &[u8], format: FormatArg) -> Result<Trace<'_>> {
-    let (dialect, noise_lines_skipped, mut events) = match format {
-        FormatArg::Cpy314Post => lex_v1(input)?,
-        FormatArg::Cpy3ImportTime => lex_cpy3_or_auto(input, false)?,
-        FormatArg::Auto => lex_cpy3_or_auto(input, true)?,
-    };
+    // Heap-allocated 8 KiB chunk buffer keeps stack frame usage tiny (safe on 256 KiB stacks).
+    let mut chunk = vec![0u8; 8192];
+    let line_buf_cap = limits.max_line_bytes.saturating_add(2);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    loop {
+        let remaining = limits
+            .max_bytes
+            .saturating_add(1)
+            .saturating_sub(total_bytes);
+        if remaining == 0 {
+            return Err(Error::limit("E_BYTES", 0));
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Error::global(5, "E_READ")),
+        };
+
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > limits.max_bytes {
+            return Err(Error::limit("E_BYTES", 0));
+        }
+        if format == FormatArg::Auto && lexer.saw_cached && total_bytes > lexer.v1_max_bytes {
+            return Err(Error::limit("E_BYTES", 0));
+        }
+
+        if lexer.first_err.is_some() {
+            // Drain into the fixed 8 KiB scratch buffer with zero further allocations.
+            continue;
+        }
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() && lexer.first_err.is_none() {
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let seg = &slice[..nl_pos];
+                if line_buf.is_empty() {
+                    if seg.len() > line_buf_cap {
+                        lexer.record_line_overflow();
+                    } else {
+                        lexer.process_line(seg, true);
+                    }
+                } else {
+                    let allowed = line_buf_cap.saturating_sub(line_buf.len());
+                    if seg.len() > allowed {
+                        lexer.record_line_overflow();
+                        line_buf.clear();
+                    } else {
+                        line_buf.extend_from_slice(seg);
+                        lexer.process_line(&line_buf, true);
+                        line_buf.clear();
+                    }
+                }
+                slice = &slice[nl_pos + 1..];
+            } else {
+                let allowed = line_buf_cap.saturating_sub(line_buf.len());
+                if slice.len() > allowed {
+                    lexer.record_line_overflow();
+                    line_buf.clear();
+                    break;
+                }
+                line_buf.extend_from_slice(slice);
+                break;
+            }
+        }
+    }
+
+    if lexer.first_err.is_none() && !line_buf.is_empty() {
+        lexer.process_line(&line_buf, false);
+        line_buf.clear();
+    }
+
+    let (dialect, noise_lines_skipped, pool, mut events) = lexer.finish(total_bytes)?;
     let preorder = link(&mut events)?;
+
     let mut totals = Counts::default();
-    let mut groups = BTreeMap::<&str, Counts>::new();
+    let mut groups = BTreeMap::<u32, Counts>::new();
     let mut gap_rows = 0;
     let mut root_sum_us = None;
     for event in &events {
         totals.observe(event.timing)?;
         groups
-            .entry(event.name)
+            .entry(event.name_id)
             .or_default()
             .observe(event.timing)?;
         if let Some(t) = event.timing {
@@ -500,11 +745,17 @@ pub fn parse_with_format(input: &[u8], format: FormatArg) -> Result<Trace<'_>> {
             }
         }
     }
-    let mut names: Vec<_> = groups.into_iter().collect();
-    names.sort_unstable_by(|(a, x), (b, y)| y.self_sum_us.cmp(&x.self_sum_us).then(a.cmp(b)));
+    let mut names: Vec<(u32, Counts)> = groups.into_iter().collect();
+    names.sort_unstable_by(|(a_id, x), (b_id, y)| {
+        let a_name = pool.get(*a_id as usize).map_or("", String::as_str);
+        let b_name = pool.get(*b_id as usize).map_or("", String::as_str);
+        y.self_sum_us.cmp(&x.self_sum_us).then(a_name.cmp(b_name))
+    });
+
     Ok(Trace {
         dialect,
         noise_lines_skipped,
+        pool,
         events,
         preorder,
         names,
@@ -512,4 +763,12 @@ pub fn parse_with_format(input: &[u8], format: FormatArg) -> Result<Trace<'_>> {
         root_sum_us,
         gap_rows,
     })
+}
+
+pub fn parse_slice(input: &[u8], format: FormatArg, limits: Limits) -> Result<Trace> {
+    parse_reader(input, format, limits)
+}
+
+pub fn parse(input: &[u8]) -> Result<Trace> {
+    parse_slice(input, FormatArg::Cpy314Post, Limits::v1())
 }

@@ -2,8 +2,9 @@ use crate::analyze;
 use crate::check::{self, CheckConfig};
 use crate::diff;
 use crate::export::{self, SarifOptions, SvgOptions};
+use crate::limits::{LimitOverrides, Limits};
 use crate::report;
-use crate::trace::{self, FormatArg};
+use crate::trace::{self, FormatArg, Trace};
 use crate::{Error, Result};
 use std::env;
 use std::ffi::OsString;
@@ -21,11 +22,20 @@ py-import-xray: offline Python import-time trace analyzer
 Usage:
   py-import-xray --help
   py-import-xray -h | help [report|diff|analyze|check|export]
-  py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] < trace
-  py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
-  py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] < trace
-  py-import-xray check [--json] [--format <fmt>] [--base <p> --cand <p>] [BUDGET_FLAGS]
-  py-import-xray export --to <sarif|flamegraph-folded|svg> [--format <fmt>] [EXPORT_FLAGS]
+  py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] [LIMIT_FLAGS] < trace
+  py-import-xray diff [--json] [--format <fmt>] [--min-delta-us <N>] [LIMIT_FLAGS] <base> <cand>
+  py-import-xray analyze [--json] [--format <fmt>] [--top <N>] [LIMIT_FLAGS] < trace
+  py-import-xray check [--json] [--format <fmt>] [--base <p> --cand <p>] [BUDGET_FLAGS] [LIMIT_FLAGS]
+  py-import-xray export --to <sarif|flamegraph-folded|svg> [--format <fmt>] [EXPORT_FLAGS] [LIMIT_FLAGS]
+
+Limit flags (strictly positive integers):
+  --max-bytes <N>         Maximum input stream bytes (ceiling 134217728)
+  --max-line-bytes <N>    Maximum input line bytes (ceiling 65536)
+  --max-depth <N>         Maximum import nesting depth (ceiling 10240)
+  --max-nodes <N>         Maximum trace rows (ceiling 500000)
+  --max-output-bytes <N>  Maximum rendered output bytes (ceiling 134217728)
+  Under cpy314-post (including default report), limit flags may only tighten
+  bounds below the v0.1 defaults; values above v0.1 defaults exit 2 (E_USAGE).
 
 Dialects:
   cpy314-post      Synthetic v0.1 grammar (default for report; real CPython 3.14.0
@@ -50,15 +60,20 @@ Attribution caveats:
 
 const REPORT_HELP: &str = "\
 Usage:
-  py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] < trace
+  py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] [LIMIT_FLAGS] < trace
 
 Reads one finite trace stream from standard input and emits either a text tree
 and name-sum table or compact JSON (schema py-import-xray/1).
 
 Flags:
-  --json            Emit compact single-line JSON instead of text
-  --format <fmt>    Input dialect: cpy314-post (default), cpy3-importtime, or auto
-  --help, -h        Show this help text without reading stdin
+  --json                  Emit compact single-line JSON instead of text
+  --format <fmt>          Input dialect: cpy314-post (default), cpy3-importtime, or auto
+  --max-bytes <N>         Stream byte limit (tighten-only under cpy314-post)
+  --max-line-bytes <N>    Line byte limit (tighten-only under cpy314-post)
+  --max-depth <N>         Nesting depth limit (tighten-only under cpy314-post)
+  --max-nodes <N>         Row count limit (tighten-only under cpy314-post)
+  --max-output-bytes <N>  Output byte limit (tighten-only under cpy314-post)
+  --help, -h              Show this help text without reading stdin
 
 Caveats:
   critical_path remains unknown in report output. Failed imports, dynamic
@@ -69,22 +84,27 @@ Caveats:
 
 const DIFF_HELP: &str = "\
 Usage:
-  py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
+  py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] [LIMIT_FLAGS] <base> <cand>
 
 Compares two import traces (base vs candidate) and reports self/max-inclusive
 deltas, new transitive imports with parent chains, new roots, removed imports,
 and depth shifts (schema py-import-xray-diff/1).
 
 Flags:
-  --json              Emit compact single-line JSON instead of text
-  --format <fmt>      Input dialect: auto (default), cpy3-importtime, or cpy314-post
-  --min-delta-us <N>  Filter module rows to |delta_self| >= N or |delta_max_inclusive| >= N (default 0)
-  --help, -h          Show this help text without reading stdin
+  --json                  Emit compact single-line JSON instead of text
+  --format <fmt>          Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --min-delta-us <N>      Filter module rows to |delta_self| >= N or |delta_max_inclusive| >= N (default 0)
+  --max-bytes <N>         Stream byte limit
+  --max-line-bytes <N>    Line byte limit
+  --max-depth <N>         Nesting depth limit
+  --max-nodes <N>         Row count limit
+  --max-output-bytes <N>  Output byte limit
+  --help, -h              Show this help text without reading stdin
 
 Operands:
-  <base> <cand>       Regular file paths (or '-' for stdin on at most one operand).
-                      Non-regular files (FIFOs, devices, sockets, directories) fail
-                      closed with E_READ (exit 5) without blocking.
+  <base> <cand>           Regular file paths (or '-' for stdin on at most one operand).
+                          Non-regular files (FIFOs, devices, sockets, directories) fail
+                          closed with E_READ (exit 5) without blocking.
 
 Caveats:
   Observations cannot establish cause, wall time, or savings.
@@ -92,16 +112,21 @@ Caveats:
 
 const ANALYZE_HELP: &str = "\
 Usage:
-  py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] < trace
+  py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] [LIMIT_FLAGS] < trace
 
 Extracts the heaviest inclusive descent chain (heaviest_chain), top-level package
 self-time rollups, and import anomaly diagnostics (schema py-import-xray-analyze/1).
 
 Flags:
-  --json            Emit compact single-line JSON instead of text
-  --format <fmt>    Input dialect: auto (default), cpy3-importtime, or cpy314-post
-  --top <N>         Limit package rollup table to top N packages (N >= 1)
-  --help, -h        Show this help text without reading stdin
+  --json                  Emit compact single-line JSON instead of text
+  --format <fmt>          Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --top <N>               Limit package rollup table to top N packages (N >= 1)
+  --max-bytes <N>         Stream byte limit
+  --max-line-bytes <N>    Line byte limit
+  --max-depth <N>         Nesting depth limit
+  --max-nodes <N>         Row count limit
+  --max-output-bytes <N>  Output byte limit
+  --help, -h              Show this help text without reading stdin
 
 Caveats:
   critical_path remains unknown in all outputs. Single-threaded imports execute
@@ -115,8 +140,8 @@ Caveats:
 
 const CHECK_HELP: &str = "\
 Usage:
-  py-import-xray check [--json] [--format <fmt>] [--max-total-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate] < trace
-  py-import-xray check [--json] [--format <fmt>] --base <path> --cand <path> [--max-total-us <N>] [--max-regression-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate]
+  py-import-xray check [--json] [--format <fmt>] [--max-total-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate] [LIMIT_FLAGS] < trace
+  py-import-xray check [--json] [--format <fmt>] --base <path> --cand <path> [--max-total-us <N>] [--max-regression-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate] [LIMIT_FLAGS]
 
 Evaluates deterministic import-time budget rules (schema py-import-xray-check/1).
 Exits 0 when all budgets pass, 1 when any budget fails (with empty stderr), and
@@ -131,6 +156,11 @@ Flags:
   --max-regression-us <N>   Fail if cand_total - base_total exceeds N us (paired only)
   --max-module-self-us <N>  Fail if any module's summed self time exceeds N us
   --fail-on-duplicate       Fail if any module has duplicate timed imports
+  --max-bytes <N>           Stream byte limit
+  --max-line-bytes <N>      Line byte limit
+  --max-depth <N>           Nesting depth limit
+  --max-nodes <N>           Row count limit
+  --max-output-bytes <N>    Output byte limit
   --help, -h                Show this help text without reading stdin
 
 Caveats:
@@ -139,9 +169,9 @@ Caveats:
 
 const EXPORT_HELP: &str = "\
 Usage:
-  py-import-xray export --to sarif [--format <fmt>] [--artifact-uri <relpath>] [--max-total-us <N>] [--max-module-self-us <N>] [--base <p> --cand <p> [--max-regression-us <N>]]
-  py-import-xray export --to flamegraph-folded [--format <fmt>] [--min-us <N>] < trace
-  py-import-xray export --to svg [--format <fmt>] [--title <text>] [--width <px>] [--min-us <N>] < trace
+  py-import-xray export --to sarif [--format <fmt>] [--artifact-uri <relpath>] [--max-total-us <N>] [--max-module-self-us <N>] [--base <p> --cand <p> [--max-regression-us <N>]] [LIMIT_FLAGS]
+  py-import-xray export --to flamegraph-folded [--format <fmt>] [--min-us <N>] [LIMIT_FLAGS] < trace
+  py-import-xray export --to svg [--format <fmt>] [--title <text>] [--width <px>] [--min-us <N>] [LIMIT_FLAGS] < trace
 
 Exports a trace as OASIS SARIF 2.1.0 JSON, Brendan Gregg folded stacks, or a
 pure-ASCII SVG icicle chart.
@@ -157,6 +187,11 @@ Flags:
   --min-us <N>              Minimum duration threshold in us (default 1; folded/svg only)
   --title <text>            Printable ASCII title (1..=120 bytes; svg only)
   --width <px>              SVG width in pixels (320..=4096, default 1200; svg only)
+  --max-bytes <N>           Stream byte limit
+  --max-line-bytes <N>      Line byte limit
+  --max-depth <N>           Nesting depth limit
+  --max-nodes <N>           Row count limit
+  --max-output-bytes <N>    Output byte limit
   --help, -h                Show this help text without reading stdin
 
 Caveats:
@@ -182,15 +217,18 @@ impl Operand {
 enum ExportAction {
     Sarif {
         format: FormatArg,
+        limits: Limits,
         pair: Option<(Operand, Operand)>,
         opts: SarifOptions,
     },
     Folded {
         format: FormatArg,
+        limits: Limits,
         min_us: i64,
     },
     Svg {
         format: FormatArg,
+        limits: Limits,
         opts: SvgOptions,
     },
 }
@@ -200,10 +238,12 @@ enum Action {
     Report {
         json: bool,
         format: FormatArg,
+        limits: Limits,
     },
     Diff {
         json: bool,
         format: FormatArg,
+        limits: Limits,
         min_delta_us: i64,
         base: Operand,
         cand: Operand,
@@ -211,11 +251,13 @@ enum Action {
     Analyze {
         json: bool,
         format: FormatArg,
+        limits: Limits,
         top: Option<usize>,
     },
     Check {
         json: bool,
         format: FormatArg,
+        limits: Limits,
         pair: Option<(Operand, Operand)>,
         config: CheckConfig,
     },
@@ -256,6 +298,30 @@ fn parse_svg_width(s: &str) -> Result<u32> {
         return Err(Error::global(2, "E_USAGE"));
     }
     Ok(val)
+}
+
+fn try_parse_limit_flag(
+    flag: &str,
+    rest: &[OsString],
+    i: usize,
+    overrides: &mut LimitOverrides,
+) -> Result<bool> {
+    let slot = match flag {
+        "--max-bytes" => &mut overrides.max_bytes,
+        "--max-line-bytes" => &mut overrides.max_line_bytes,
+        "--max-depth" => &mut overrides.max_depth,
+        "--max-nodes" => &mut overrides.max_nodes,
+        "--max-output-bytes" => &mut overrides.max_output_bytes,
+        _ => return Ok(false),
+    };
+    if slot.is_some() || i + 1 >= rest.len() {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    let val = rest[i + 1]
+        .to_str()
+        .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+    *slot = Some(parse_pos_usize(val)?);
+    Ok(true)
 }
 
 fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
@@ -314,11 +380,16 @@ fn parse_report_flags(rest: &[OsString]) -> Result<Action> {
     }
     let mut json = false;
     let mut format: Option<FormatArg> = None;
+    let mut overrides = LimitOverrides::default();
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i]
             .to_str()
             .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        if try_parse_limit_flag(arg, rest, i, &mut overrides)? {
+            i += 2;
+            continue;
+        }
         match arg {
             "--json" => {
                 if json {
@@ -342,9 +413,12 @@ fn parse_report_flags(rest: &[OsString]) -> Result<Action> {
             _ => return Err(Error::global(2, "E_USAGE")),
         }
     }
+    let format = format.unwrap_or(FormatArg::Cpy314Post);
+    let limits = overrides.resolve(format)?;
     Ok(Action::Report {
         json,
-        format: format.unwrap_or(FormatArg::Cpy314Post),
+        format,
+        limits,
     })
 }
 
@@ -355,11 +429,16 @@ fn parse_diff_flags(rest: &[OsString]) -> Result<Action> {
     let mut json = false;
     let mut format: Option<FormatArg> = None;
     let mut min_delta_us: Option<i64> = None;
+    let mut overrides = LimitOverrides::default();
     let mut operands: Vec<Operand> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let raw = &rest[i];
         if let Some(s) = raw.to_str() {
+            if try_parse_limit_flag(s, rest, i, &mut overrides)? {
+                i += 2;
+                continue;
+            }
             match s {
                 "--json" => {
                     if json {
@@ -416,9 +495,12 @@ fn parse_diff_flags(rest: &[OsString]) -> Result<Action> {
     if matches!((&base, &cand), (Operand::Stdin, Operand::Stdin)) {
         return Err(Error::global(2, "E_USAGE"));
     }
+    let format = format.unwrap_or(FormatArg::Auto);
+    let limits = overrides.resolve(format)?;
     Ok(Action::Diff {
         json,
-        format: format.unwrap_or(FormatArg::Auto),
+        format,
+        limits,
         min_delta_us: min_delta_us.unwrap_or(0),
         base,
         cand,
@@ -432,11 +514,16 @@ fn parse_analyze_flags(rest: &[OsString]) -> Result<Action> {
     let mut json = false;
     let mut format: Option<FormatArg> = None;
     let mut top: Option<usize> = None;
+    let mut overrides = LimitOverrides::default();
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i]
             .to_str()
             .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        if try_parse_limit_flag(arg, rest, i, &mut overrides)? {
+            i += 2;
+            continue;
+        }
         match arg {
             "--json" => {
                 if json {
@@ -470,9 +557,12 @@ fn parse_analyze_flags(rest: &[OsString]) -> Result<Action> {
             _ => return Err(Error::global(2, "E_USAGE")),
         }
     }
+    let format = format.unwrap_or(FormatArg::Auto);
+    let limits = overrides.resolve(format)?;
     Ok(Action::Analyze {
         json,
-        format: format.unwrap_or(FormatArg::Auto),
+        format,
+        limits,
         top,
     })
 }
@@ -502,12 +592,17 @@ fn parse_check_flags(rest: &[OsString]) -> Result<Action> {
     let mut base: Option<Operand> = None;
     let mut cand: Option<Operand> = None;
     let mut config = CheckConfig::default();
+    let mut overrides = LimitOverrides::default();
 
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i]
             .to_str()
             .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        if try_parse_limit_flag(arg, rest, i, &mut overrides)? {
+            i += 2;
+            continue;
+        }
         match arg {
             "--json" => {
                 if json {
@@ -589,10 +684,13 @@ fn parse_check_flags(rest: &[OsString]) -> Result<Action> {
     if config.max_regression_us.is_some() && pair.is_none() {
         return Err(Error::global(2, "E_USAGE"));
     }
+    let format = format.unwrap_or(FormatArg::Auto);
+    let limits = overrides.resolve(format)?;
 
     Ok(Action::Check {
         json,
-        format: format.unwrap_or(FormatArg::Auto),
+        format,
+        limits,
         pair,
         config,
     })
@@ -620,12 +718,17 @@ fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
     let mut min_us: Option<i64> = None;
     let mut title: Option<String> = None;
     let mut width: Option<u32> = None;
+    let mut overrides = LimitOverrides::default();
 
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i]
             .to_str()
             .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        if try_parse_limit_flag(arg, rest, i, &mut overrides)? {
+            i += 2;
+            continue;
+        }
         match arg {
             "--to" => {
                 if target.is_some() || i + 1 >= rest.len() {
@@ -749,6 +852,7 @@ fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
 
     let target = target.ok_or_else(|| Error::global(2, "E_USAGE"))?;
     let format = format.unwrap_or(FormatArg::Auto);
+    let limits = overrides.resolve(format)?;
 
     match target {
         ExportTarget::Sarif => {
@@ -761,6 +865,7 @@ fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
             }
             Ok(Action::Export(ExportAction::Sarif {
                 format,
+                limits,
                 pair,
                 opts: SarifOptions {
                     artifact_uri,
@@ -784,6 +889,7 @@ fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
             }
             Ok(Action::Export(ExportAction::Folded {
                 format,
+                limits,
                 min_us: min_us.unwrap_or(1),
             }))
         }
@@ -799,6 +905,7 @@ fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
             }
             Ok(Action::Export(ExportAction::Svg {
                 format,
+                limits,
                 opts: SvgOptions {
                     title: title.unwrap_or_else(|| "py-import-xray import icicle".to_owned()),
                     width: width.unwrap_or(1200),
@@ -830,34 +937,18 @@ pub fn open_regular_file(path: &Path, max_bytes: usize) -> Result<BufReader<Take
     Ok(BufReader::with_capacity(8192, file.take(cap)))
 }
 
-fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
-    // Take stops at the first excess byte even if the producer never closes.
-    let mut input = Vec::new();
-    let cap = (max_bytes as u64).saturating_add(1);
-    io::stdin()
-        .lock()
-        .take(cap)
-        .read_to_end(&mut input)
-        .map_err(|_| Error::global(5, "E_READ"))?;
-    if input.len() > max_bytes {
-        return Err(Error::limit("E_BYTES", 0));
-    }
-    Ok(input)
+fn parse_stdin(format: FormatArg, limits: Limits) -> Result<Trace> {
+    let stdin = io::stdin();
+    let reader = BufReader::with_capacity(8192, stdin.lock());
+    trace::parse_reader(reader, format, limits)
 }
 
-fn read_operand_bounded(operand: &Operand, max_bytes: usize) -> Result<Vec<u8>> {
+fn parse_operand(operand: &Operand, format: FormatArg, limits: Limits) -> Result<Trace> {
     match operand {
-        Operand::Stdin => read_stdin_bounded(max_bytes),
+        Operand::Stdin => parse_stdin(format, limits),
         Operand::File(path) => {
-            let mut reader = open_regular_file(path, max_bytes)?;
-            let mut input = Vec::new();
-            reader
-                .read_to_end(&mut input)
-                .map_err(|_| Error::global(5, "E_READ"))?;
-            if input.len() > max_bytes {
-                return Err(Error::limit("E_BYTES", 0));
-            }
-            Ok(input)
+            let reader = open_regular_file(path, limits.max_bytes)?;
+            trace::parse_reader(reader, format, limits)
         }
     }
 }
@@ -869,10 +960,13 @@ fn run() -> Result<RunOutput> {
             exit_code: 0,
             stdout,
         }),
-        Action::Report { json, format } => {
-            let input = read_stdin_bounded(format.default_max_bytes())?;
-            let trace = trace::parse_with_format(&input, format)?;
-            let stdout = report::render(&trace, json)?;
+        Action::Report {
+            json,
+            format,
+            limits,
+        } => {
+            let trace = parse_stdin(format, limits)?;
+            let stdout = report::render(&trace, json, limits)?;
             Ok(RunOutput {
                 exit_code: 0,
                 stdout,
@@ -881,27 +975,29 @@ fn run() -> Result<RunOutput> {
         Action::Diff {
             json,
             format,
+            limits,
             min_delta_us,
             base,
             cand,
         } => {
-            let max_bytes = format.default_max_bytes();
-            let base_bytes = read_operand_bounded(&base, max_bytes)?;
-            let cand_bytes = read_operand_bounded(&cand, max_bytes)?;
-            let base_trace = trace::parse_with_format(&base_bytes, format)?;
-            let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
+            let base_trace = parse_operand(&base, format, limits)?;
+            let cand_trace = parse_operand(&cand, format, limits)?;
             let diff_report = diff::compute(&base_trace, &cand_trace, min_delta_us)?;
-            let stdout = diff::render(&diff_report, &cand_trace, json)?;
+            let stdout = diff::render(&diff_report, &cand_trace, json, limits)?;
             Ok(RunOutput {
                 exit_code: 0,
                 stdout,
             })
         }
-        Action::Analyze { json, format, top } => {
-            let input = read_stdin_bounded(format.default_max_bytes())?;
-            let trace = trace::parse_with_format(&input, format)?;
+        Action::Analyze {
+            json,
+            format,
+            limits,
+            top,
+        } => {
+            let trace = parse_stdin(format, limits)?;
             let analysis = analyze::analyze(&trace, top)?;
-            let stdout = analyze::render(&analysis, json)?;
+            let stdout = analyze::render(&analysis, json, limits)?;
             Ok(RunOutput {
                 exit_code: 0,
                 stdout,
@@ -910,43 +1006,41 @@ fn run() -> Result<RunOutput> {
         Action::Check {
             json,
             format,
+            limits,
             pair,
             config,
         } => {
-            let max_bytes = format.default_max_bytes();
             let outcome = match pair {
                 Some((base_op, cand_op)) => {
-                    let base_bytes = read_operand_bounded(&base_op, max_bytes)?;
-                    let cand_bytes = read_operand_bounded(&cand_op, max_bytes)?;
-                    let base_trace = trace::parse_with_format(&base_bytes, format)?;
-                    let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
+                    let base_trace = parse_operand(&base_op, format, limits)?;
+                    let cand_trace = parse_operand(&cand_op, format, limits)?;
                     check::check(Some(&base_trace), &cand_trace, config)?
                 }
                 None => {
-                    let input = read_stdin_bounded(max_bytes)?;
-                    let trace = trace::parse_with_format(&input, format)?;
+                    let trace = parse_stdin(format, limits)?;
                     check::check(None, &trace, config)?
                 }
             };
             let exit_code = if outcome.passed { 0 } else { 1 };
-            let stdout = check::render(&outcome, json)?;
+            let stdout = check::render(&outcome, json, limits)?;
             Ok(RunOutput { exit_code, stdout })
         }
         Action::Export(export_action) => match export_action {
-            ExportAction::Sarif { format, pair, opts } => {
-                let max_bytes = format.default_max_bytes();
+            ExportAction::Sarif {
+                format,
+                limits,
+                pair,
+                opts,
+            } => {
                 let stdout = match pair {
                     Some((base_op, cand_op)) => {
-                        let base_bytes = read_operand_bounded(&base_op, max_bytes)?;
-                        let cand_bytes = read_operand_bounded(&cand_op, max_bytes)?;
-                        let base_trace = trace::parse_with_format(&base_bytes, format)?;
-                        let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
-                        export::to_sarif(Some(&base_trace), &cand_trace, &opts)?
+                        let base_trace = parse_operand(&base_op, format, limits)?;
+                        let cand_trace = parse_operand(&cand_op, format, limits)?;
+                        export::to_sarif(Some(&base_trace), &cand_trace, &opts, limits)?
                     }
                     None => {
-                        let input = read_stdin_bounded(max_bytes)?;
-                        let trace = trace::parse_with_format(&input, format)?;
-                        export::to_sarif(None, &trace, &opts)?
+                        let trace = parse_stdin(format, limits)?;
+                        export::to_sarif(None, &trace, &opts, limits)?
                     }
                 };
                 Ok(RunOutput {
@@ -954,19 +1048,25 @@ fn run() -> Result<RunOutput> {
                     stdout,
                 })
             }
-            ExportAction::Folded { format, min_us } => {
-                let input = read_stdin_bounded(format.default_max_bytes())?;
-                let trace = trace::parse_with_format(&input, format)?;
-                let stdout = export::to_folded(&trace, min_us)?;
+            ExportAction::Folded {
+                format,
+                limits,
+                min_us,
+            } => {
+                let trace = parse_stdin(format, limits)?;
+                let stdout = export::to_folded(&trace, min_us, limits)?;
                 Ok(RunOutput {
                     exit_code: 0,
                     stdout,
                 })
             }
-            ExportAction::Svg { format, opts } => {
-                let input = read_stdin_bounded(format.default_max_bytes())?;
-                let trace = trace::parse_with_format(&input, format)?;
-                let stdout = export::to_svg(&trace, &opts)?;
+            ExportAction::Svg {
+                format,
+                limits,
+                opts,
+            } => {
+                let trace = parse_stdin(format, limits)?;
+                let stdout = export::to_svg(&trace, &opts, limits)?;
                 Ok(RunOutput {
                     exit_code: 0,
                     stdout,

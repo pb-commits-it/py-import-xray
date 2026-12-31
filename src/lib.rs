@@ -5,6 +5,7 @@ pub mod check;
 pub mod cli;
 pub mod diff;
 pub mod export;
+pub mod limits;
 pub mod report;
 pub mod trace;
 

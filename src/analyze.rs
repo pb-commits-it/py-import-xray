@@ -1,4 +1,5 @@
-use crate::report::{json_escape, number, output_limit_for_dialect, Buffer};
+use crate::limits::Limits;
+use crate::report::{json_escape, number, Buffer};
 use crate::trace::{Dialect, Trace};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,7 +135,7 @@ fn ratio_bps(numer: i64, denom: i64) -> Result<u64> {
     u64::try_from(scaled).map_err(|_| Error::INTERNAL)
 }
 
-fn is_descendant(trace: &Trace<'_>, candidate_idx: usize, ancestor_id: usize) -> Result<bool> {
+fn is_descendant(trace: &Trace, candidate_idx: usize, ancestor_id: usize) -> Result<bool> {
     let mut cur = trace
         .events
         .get(candidate_idx)
@@ -156,7 +157,7 @@ fn is_descendant(trace: &Trace<'_>, candidate_idx: usize, ancestor_id: usize) ->
     Ok(false)
 }
 
-pub fn analyze(trace: &Trace<'_>, top: Option<usize>) -> Result<Analysis> {
+pub fn analyze(trace: &Trace, top: Option<usize>) -> Result<Analysis> {
     let n = trace.events.len();
     let bucket_count = n.checked_add(1).ok_or(Error::INTERNAL)?;
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); bucket_count];
@@ -176,16 +177,13 @@ pub fn analyze(trace: &Trace<'_>, top: Option<usize>) -> Result<Analysis> {
         }
     }
 
-    // 1. Iterative heaviest-chain extraction (max inclusive descent, tie-break lowest id).
     let heaviest_chain = extract_heaviest_chain(trace, &children)?;
 
-    // 2. Top-level package rollup (exact non-overlapping partition of self_sum_us).
     let mut packages = compute_packages(trace)?;
     if let Some(limit) = top {
         packages.truncate(limit);
     }
 
-    // 3. Deterministic anomaly diagnostics.
     let anomalies = detect_anomalies(trace, &direct_timed_children)?;
 
     Ok(Analysis {
@@ -201,8 +199,8 @@ pub fn analyze(trace: &Trace<'_>, top: Option<usize>) -> Result<Analysis> {
     })
 }
 
-fn extract_heaviest_chain(trace: &Trace<'_>, children: &[Vec<usize>]) -> Result<HeaviestChain> {
-    let mut best_root: Option<(i64, usize, usize)> = None; // (inclusive_us, id, idx)
+fn extract_heaviest_chain(trace: &Trace, children: &[Vec<usize>]) -> Result<HeaviestChain> {
+    let mut best_root: Option<(i64, usize, usize)> = None;
     for &idx in &children[0] {
         let e = trace.events.get(idx).ok_or(Error::INTERNAL)?;
         if let Some(t) = e.timing {
@@ -243,7 +241,7 @@ fn extract_heaviest_chain(trace: &Trace<'_>, children: &[Vec<usize>]) -> Result<
         nodes.push(ChainHop {
             id: e.id,
             depth: e.depth,
-            name: e.name.to_owned(),
+            name: trace.event_name(e).to_owned(),
             self_us: t.self_us,
             inclusive_us: t.inclusive_us,
             share_bps: ratio_bps(t.inclusive_us, root_inc)?,
@@ -281,18 +279,19 @@ fn extract_heaviest_chain(trace: &Trace<'_>, children: &[Vec<usize>]) -> Result<
     })
 }
 
-struct PkgAcc<'a> {
-    modules: BTreeSet<&'a str>,
+struct PkgAcc {
+    modules: BTreeSet<u32>,
     timed: usize,
     cached: usize,
     self_sum_us: Option<i64>,
     max_inclusive_us: Option<i64>,
 }
 
-fn compute_packages(trace: &Trace<'_>) -> Result<Vec<PackageRollup>> {
-    let mut map: BTreeMap<&str, PkgAcc<'_>> = BTreeMap::new();
+fn compute_packages(trace: &Trace) -> Result<Vec<PackageRollup>> {
+    let mut map: BTreeMap<&str, PkgAcc> = BTreeMap::new();
     for event in &trace.events {
-        let pkg = event.name.split('.').next().unwrap_or(event.name);
+        let name = trace.event_name(event);
+        let pkg = name.split('.').next().unwrap_or(name);
         let acc = map.entry(pkg).or_insert_with(|| PkgAcc {
             modules: BTreeSet::new(),
             timed: 0,
@@ -300,7 +299,7 @@ fn compute_packages(trace: &Trace<'_>) -> Result<Vec<PackageRollup>> {
             self_sum_us: None,
             max_inclusive_us: None,
         });
-        acc.modules.insert(event.name);
+        acc.modules.insert(event.name_id);
         if let Some(t) = event.timing {
             acc.timed = acc.timed.checked_add(1).ok_or(Error::INTERNAL)?;
             let next_self = acc
@@ -344,12 +343,12 @@ fn compute_packages(trace: &Trace<'_>) -> Result<Vec<PackageRollup>> {
     Ok(packages)
 }
 
-fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Result<Vec<Anomaly>> {
+fn detect_anomalies(trace: &Trace, direct_timed_children: &[usize]) -> Result<Vec<Anomaly>> {
     let mut anomalies = Vec::new();
-    let mut timed_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut cached_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut timed_by_name: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut cached_by_name: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
 
-    let mut deepest: Option<(usize, usize, usize)> = None; // (depth, id, idx)
+    let mut deepest: Option<(usize, usize, usize)> = None;
 
     for (idx, event) in trace.events.iter().enumerate() {
         if event.depth >= 16 {
@@ -365,7 +364,7 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
         }
 
         if let Some(t) = event.timing {
-            timed_by_name.entry(event.name).or_default().push(idx);
+            timed_by_name.entry(event.name_id).or_default().push(idx);
             let n_children = *direct_timed_children.get(idx).ok_or(Error::INTERNAL)?;
             match trace.dialect {
                 Dialect::Cpy3ImportTime => {
@@ -375,7 +374,7 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
                         anomalies.push(Anomaly {
                             severity: Severity::Warning,
                             kind: AnomalyKind::AccountingViolation,
-                            name: event.name.to_owned(),
+                            name: trace.event_name(event).to_owned(),
                             first_event_id: event.id,
                             line: event.line,
                             event_ids: vec![event.id],
@@ -392,7 +391,7 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
                         anomalies.push(Anomaly {
                             severity: Severity::Warning,
                             kind: AnomalyKind::UnattributedGap,
-                            name: event.name.to_owned(),
+                            name: trace.event_name(event).to_owned(),
                             first_event_id: event.id,
                             line: event.line,
                             event_ids: vec![event.id],
@@ -406,12 +405,11 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
                 }
             }
         } else {
-            cached_by_name.entry(event.name).or_default().push(idx);
+            cached_by_name.entry(event.name_id).or_default().push(idx);
         }
     }
 
-    // duplicate_timed_import
-    for (&name, indices) in &timed_by_name {
+    for (&name_id, indices) in &timed_by_name {
         if indices.len() >= 2 {
             let mut ids = Vec::with_capacity(indices.len());
             let mut sum: i64 = 0;
@@ -425,7 +423,7 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
             anomalies.push(Anomaly {
                 severity: Severity::Warning,
                 kind: AnomalyKind::DuplicateTimedImport,
-                name: name.to_owned(),
+                name: trace.name(name_id).to_owned(),
                 first_event_id: first.id,
                 line: first.line,
                 event_ids: ids,
@@ -438,12 +436,11 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
         }
     }
 
-    // reimport_after_cache (exclude circular-import self-references where cached is a descendant of timed)
-    for (&name, cached_indices) in &cached_by_name {
-        let Some(timed_indices) = timed_by_name.get(name) else {
+    for (&name_id, cached_indices) in &cached_by_name {
+        let Some(timed_indices) = timed_by_name.get(&name_id) else {
             continue;
         };
-        let mut offending_timed: Vec<(usize, usize)> = Vec::new(); // (id, line)
+        let mut offending_timed: Vec<(usize, usize)> = Vec::new();
         for &t_idx in timed_indices {
             let timed_ev = trace.events.get(t_idx).ok_or(Error::INTERNAL)?;
             let mut triggered = false;
@@ -462,7 +459,7 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
             anomalies.push(Anomaly {
                 severity: Severity::Warning,
                 kind: AnomalyKind::ReimportAfterCache,
-                name: name.to_owned(),
+                name: trace.name(name_id).to_owned(),
                 first_event_id: first_id,
                 line: first_line,
                 event_ids: offending_timed.iter().map(|&(id, _)| id).collect(),
@@ -475,13 +472,12 @@ fn detect_anomalies(trace: &Trace<'_>, direct_timed_children: &[usize]) -> Resul
         }
     }
 
-    // excessive_depth (deepest event when depth >= 16)
     if let Some((depth, _, idx)) = deepest {
         let e = trace.events.get(idx).ok_or(Error::INTERNAL)?;
         anomalies.push(Anomaly {
             severity: Severity::Info,
             kind: AnomalyKind::ExcessiveDepth,
-            name: e.name.to_owned(),
+            name: trace.event_name(e).to_owned(),
             first_event_id: e.id,
             line: e.line,
             event_ids: vec![e.id],
@@ -664,8 +660,8 @@ fn render_json(out: &mut Buffer, analysis: &Analysis) -> Result<()> {
     Ok(())
 }
 
-pub fn render(analysis: &Analysis, as_json: bool) -> Result<String> {
-    let mut out = Buffer::new(output_limit_for_dialect(analysis.dialect));
+pub fn render(analysis: &Analysis, as_json: bool, limits: Limits) -> Result<String> {
+    let mut out = Buffer::new(limits.max_output_bytes);
     if as_json {
         render_json(&mut out, analysis)?;
     } else {

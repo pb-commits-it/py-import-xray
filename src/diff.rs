@@ -1,4 +1,5 @@
-use crate::report::{json_escape, number, output_limit_for_dialect, Buffer};
+use crate::limits::Limits;
+use crate::report::{json_escape, number, Buffer};
 use crate::trace::{Dialect, Trace};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,17 +89,19 @@ pub struct DiffReport<'a> {
     pub depth_shifts: Vec<DepthShift<'a>>,
 }
 
-fn aggregate<'a>(trace: &'a Trace<'a>) -> Result<BTreeMap<&'a str, ModuleStats<'a>>> {
-    let mut map: BTreeMap<&'a str, ModuleStats<'a>> = BTreeMap::new();
+fn aggregate(trace: &Trace) -> Result<BTreeMap<&str, ModuleStats<'_>>> {
+    let mut map: BTreeMap<&str, ModuleStats<'_>> = BTreeMap::new();
     for (idx, event) in trace.events.iter().enumerate() {
+        let ev_name = trace.event_name(event);
         let parent_name = match event.parent {
             Some(pid) => {
                 let p_idx = pid.checked_sub(1).ok_or(Error::INTERNAL)?;
-                Some(trace.events.get(p_idx).ok_or(Error::INTERNAL)?.name)
+                let parent_ev = trace.events.get(p_idx).ok_or(Error::INTERNAL)?;
+                Some(trace.event_name(parent_ev))
             }
             None => None,
         };
-        let entry = map.entry(event.name).or_insert_with(|| ModuleStats {
+        let entry = map.entry(ev_name).or_insert_with(|| ModuleStats {
             timed_count: 0,
             cached_count: 0,
             self_sum_us: None,
@@ -135,11 +138,7 @@ fn aggregate<'a>(trace: &'a Trace<'a>) -> Result<BTreeMap<&'a str, ModuleStats<'
     Ok(map)
 }
 
-pub fn compute<'a>(
-    base: &'a Trace<'a>,
-    cand: &'a Trace<'a>,
-    min_delta_us: i64,
-) -> Result<DiffReport<'a>> {
+pub fn compute<'a>(base: &'a Trace, cand: &'a Trace, min_delta_us: i64) -> Result<DiffReport<'a>> {
     let base_map = aggregate(base)?;
     let cand_map = aggregate(cand)?;
 
@@ -331,7 +330,7 @@ pub fn compute<'a>(
 }
 
 fn collect_parent_chain_indices(
-    cand: &Trace<'_>,
+    cand: &Trace,
     start_idx: usize,
     scratch: &mut Vec<usize>,
 ) -> Result<()> {
@@ -353,7 +352,7 @@ fn collect_parent_chain_indices(
     Ok(())
 }
 
-fn render_text(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> Result<()> {
+fn render_text(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace) -> Result<()> {
     writeln!(out, "py-import-xray-diff/1 us")?;
     writeln!(
         out,
@@ -413,7 +412,7 @@ fn render_text(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> R
                 out.write_str(" -> ")?;
             }
             let ev = cand.events.get(ev_idx).ok_or(Error::INTERNAL)?;
-            out.write_str(ev.name)?;
+            out.write_str(cand.event_name(ev))?;
         }
         out.write_char('\n')?;
     }
@@ -456,7 +455,7 @@ fn render_text(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> R
     Ok(())
 }
 
-fn render_json(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> Result<()> {
+fn render_json(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace) -> Result<()> {
     write!(
         out,
         r#"{{"schema":"py-import-xray-diff/1","base_dialect":"{}","cand_dialect":"{}","base_noise_lines_skipped":{},"cand_noise_lines_skipped":{},"base_self_sum_us":{},"cand_self_sum_us":{},"delta_self_sum_us":{},"base_root_inclusive_sum_us":{},"cand_root_inclusive_sum_us":{},"delta_root_inclusive_sum_us":{},"new_transitive_count":{},"new_root_count":{},"removed_count":{},"depth_shift_count":{},"modules":["#,
@@ -523,7 +522,7 @@ fn render_json(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> R
             }
             out.write_char('"')?;
             let ev = cand.events.get(ev_idx).ok_or(Error::INTERNAL)?;
-            json_escape(out, ev.name)?;
+            json_escape(out, cand.event_name(ev))?;
             out.write_char('"')?;
         }
         out.write_str("]}")?;
@@ -591,10 +590,13 @@ fn render_json(out: &mut Buffer, report: &DiffReport<'_>, cand: &Trace<'_>) -> R
     Ok(())
 }
 
-pub fn render(report: &DiffReport<'_>, cand: &Trace<'_>, as_json: bool) -> Result<String> {
-    let limit = output_limit_for_dialect(report.base_dialect)
-        .max(output_limit_for_dialect(report.cand_dialect));
-    let mut out = Buffer::new(limit);
+pub fn render(
+    report: &DiffReport<'_>,
+    cand: &Trace,
+    as_json: bool,
+    limits: Limits,
+) -> Result<String> {
+    let mut out = Buffer::new(limits.max_output_bytes);
     if as_json {
         render_json(&mut out, report, cand)?;
     } else {

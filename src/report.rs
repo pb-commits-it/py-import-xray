@@ -1,16 +1,7 @@
+use crate::limits::Limits;
 use crate::trace::{Dialect, Event, Trace};
 use crate::{Error, Result};
 use std::fmt::{self, Write};
-
-pub(crate) const V1_OUTPUT_LIMIT: usize = 2_097_152;
-pub(crate) const V2_OUTPUT_LIMIT: usize = 33_554_432;
-
-pub(crate) const fn output_limit_for_dialect(dialect: Dialect) -> usize {
-    match dialect {
-        Dialect::Cpy314Post => V1_OUTPUT_LIMIT,
-        Dialect::Cpy3ImportTime => V2_OUTPUT_LIMIT,
-    }
-}
 
 pub(crate) struct Buffer {
     inner: String,
@@ -27,11 +18,6 @@ impl Buffer {
 
     pub(crate) fn into_inner(self) -> String {
         self.inner
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn limit(&self) -> usize {
-        self.limit
     }
 }
 
@@ -77,7 +63,7 @@ pub(crate) fn number(value: Option<impl ToString>, absent: &str) -> String {
     value.map_or_else(|| absent.to_owned(), |n| n.to_string())
 }
 
-fn kind(e: &Event<'_>) -> &'static str {
+fn kind(e: &Event) -> &'static str {
     if e.timing.is_some() {
         "timed"
     } else {
@@ -85,7 +71,7 @@ fn kind(e: &Event<'_>) -> &'static str {
     }
 }
 
-fn text(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
+fn text(out: &mut Buffer, trace: &Trace) -> Result<()> {
     let totals = &trace.totals;
     writeln!(out, "py-import-xray/1 {} us", trace.dialect.as_str())?;
     writeln!(
@@ -126,10 +112,11 @@ fn text(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
         for _ in 0..e.depth {
             out.write_str("  ")?;
         }
-        writeln!(out, "{}", e.name)?;
+        writeln!(out, "{}", trace.event_name(e))?;
     }
     writeln!(out, "self_sum timed cached name")?;
-    for (name, group) in &trace.names {
+    for &(name_id, group) in &trace.names {
+        let name = trace.name(name_id);
         writeln!(
             out,
             "{} {} {} {name}",
@@ -141,7 +128,7 @@ fn text(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
     Ok(())
 }
 
-fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
+fn json(out: &mut Buffer, trace: &Trace) -> Result<()> {
     let totals = &trace.totals;
     write!(
         out,
@@ -176,7 +163,7 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
             number(e.parent, "null"),
             e.depth
         )?;
-        json_escape(out, e.name)?;
+        json_escape(out, trace.event_name(e))?;
         write!(out, r#"","kind":"{}","#, kind(e))?;
         if let Some(t) = e.timing {
             write!(
@@ -189,12 +176,12 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
         }
     }
     out.write_str(r#"],"names":["#)?;
-    for (i, (name, group)) in trace.names.iter().enumerate() {
+    for (i, &(name_id, group)) in trace.names.iter().enumerate() {
         if i != 0 {
             out.write_char(',')?;
         }
         out.write_str(r#"{"name":""#)?;
-        json_escape(out, name)?;
+        json_escape(out, trace.name(name_id))?;
         write!(
             out,
             r#"","timed":{},"cached":{},"self_sum_us":{}}}"#,
@@ -207,8 +194,8 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
     Ok(())
 }
 
-pub fn render(trace: &Trace<'_>, as_json: bool) -> Result<String> {
-    let mut out = Buffer::new(output_limit_for_dialect(trace.dialect));
+pub fn render(trace: &Trace, as_json: bool, limits: Limits) -> Result<String> {
+    let mut out = Buffer::new(limits.max_output_bytes);
     if as_json {
         json(&mut out, trace)?;
     } else {

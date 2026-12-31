@@ -1,5 +1,6 @@
 use crate::analyze::{self, AnomalyKind};
-use crate::report::{json_escape, output_limit_for_dialect, Buffer};
+use crate::limits::Limits;
+use crate::report::{json_escape, Buffer};
 use crate::trace::{Dialect, Trace};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -47,7 +48,7 @@ pub struct CheckOutcome {
     pub violations: Vec<CheckViolation>,
 }
 
-pub(crate) fn observed_total(trace: &Trace<'_>) -> (i64, &'static str) {
+pub(crate) fn observed_total(trace: &Trace) -> (i64, &'static str) {
     if let Some(root) = trace.root_sum_us {
         (root, "root_inclusive_sum_us")
     } else if let Some(self_sum) = trace.totals.self_sum_us {
@@ -57,19 +58,15 @@ pub(crate) fn observed_total(trace: &Trace<'_>) -> (i64, &'static str) {
     }
 }
 
-fn first_line_by_name<'a>(trace: &'a Trace<'a>) -> BTreeMap<&'a str, usize> {
+fn first_line_by_name_id(trace: &Trace) -> BTreeMap<u32, usize> {
     let mut map = BTreeMap::new();
     for event in &trace.events {
-        map.entry(event.name).or_insert(event.line);
+        map.entry(event.name_id).or_insert(event.line);
     }
     map
 }
 
-pub fn check(
-    base: Option<&Trace<'_>>,
-    cand: &Trace<'_>,
-    config: CheckConfig,
-) -> Result<CheckOutcome> {
+pub fn check(base: Option<&Trace>, cand: &Trace, config: CheckConfig) -> Result<CheckOutcome> {
     let (cand_total, metric) = observed_total(cand);
     let (base_total, regression) = match base {
         Some(b) => {
@@ -109,12 +106,12 @@ pub fn check(
     }
 
     if let Some(limit) = config.max_module_self_us {
-        let first_lines = first_line_by_name(cand);
-        // cand.names is already deterministically sorted by self_sum_us desc, name asc.
-        for &(name, counts) in &cand.names {
+        let first_lines = first_line_by_name_id(cand);
+        for &(name_id, counts) in &cand.names {
             if let Some(self_sum) = counts.self_sum_us {
                 if self_sum > limit {
-                    let line = first_lines.get(name).copied().unwrap_or(1);
+                    let name = cand.name(name_id);
+                    let line = first_lines.get(&name_id).copied().unwrap_or(1);
                     violations.push(CheckViolation {
                         rule: "max_module_self_us",
                         name: Some(name.to_owned()),
@@ -264,10 +261,8 @@ fn render_json(out: &mut Buffer, outcome: &CheckOutcome) -> Result<()> {
     Ok(())
 }
 
-pub fn render(outcome: &CheckOutcome, as_json: bool) -> Result<String> {
-    let base_limit = outcome.base_dialect.map_or(0, output_limit_for_dialect);
-    let limit = output_limit_for_dialect(outcome.dialect).max(base_limit);
-    let mut out = Buffer::new(limit);
+pub fn render(outcome: &CheckOutcome, as_json: bool, limits: Limits) -> Result<String> {
+    let mut out = Buffer::new(limits.max_output_bytes);
     if as_json {
         render_json(&mut out, outcome)?;
     } else {

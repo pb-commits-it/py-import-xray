@@ -1,6 +1,7 @@
 use crate::analyze::{self, AnomalyKind};
 use crate::check::{self, CheckConfig};
-use crate::report::{json_escape, output_limit_for_dialect, Buffer};
+use crate::limits::Limits;
+use crate::report::{json_escape, Buffer};
 use crate::trace::Trace;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ const SVG_PALETTE: &[&str] = &[
     "#6d88b5", "#7ea35d", "#b56d8c", "#5d8c8a",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SarifOptions {
     pub artifact_uri: Option<String>,
     pub max_total_us: Option<i64>,
@@ -26,6 +27,16 @@ pub struct SvgOptions {
     pub title: String,
     pub width: u32,
     pub min_us: i64,
+}
+
+impl Default for SvgOptions {
+    fn default() -> Self {
+        Self {
+            title: "py-import-xray import icicle".to_owned(),
+            width: 1200,
+            min_us: 1,
+        }
+    }
 }
 
 /// Strict relative artifact URI validation:
@@ -77,10 +88,13 @@ fn write_sarif_rule(
     )
 }
 
-pub fn to_sarif(base: Option<&Trace<'_>>, cand: &Trace<'_>, opts: &SarifOptions) -> Result<String> {
-    let base_limit = base.map_or(0, |b| output_limit_for_dialect(b.dialect));
-    let limit = output_limit_for_dialect(cand.dialect).max(base_limit);
-    let mut out = Buffer::new(limit);
+pub fn to_sarif(
+    base: Option<&Trace>,
+    cand: &Trace,
+    opts: &SarifOptions,
+    limits: Limits,
+) -> Result<String> {
+    let mut out = Buffer::new(limits.max_output_bytes);
 
     let analysis = analyze::analyze(cand, None)?;
     let mut findings: Vec<SarifFinding> = Vec::new();
@@ -242,8 +256,8 @@ pub fn to_sarif(base: Option<&Trace<'_>>, cand: &Trace<'_>, opts: &SarifOptions)
     Ok(out.into_inner())
 }
 
-pub fn to_folded(trace: &Trace<'_>, min_us: i64) -> Result<String> {
-    let limit = output_limit_for_dialect(trace.dialect);
+pub fn to_folded(trace: &Trace, min_us: i64, limits: Limits) -> Result<String> {
+    let limit = limits.max_output_bytes;
     let mut stacks: BTreeMap<String, i64> = BTreeMap::new();
     let mut path_stack: Vec<usize> = Vec::new();
     let mut folded_key_bytes: usize = 0;
@@ -265,7 +279,7 @@ pub fn to_folded(trace: &Trace<'_>, min_us: i64) -> Result<String> {
             let extra = if pos == 0 { 0 } else { 1 };
             key_len = key_len
                 .checked_add(extra)
-                .and_then(|v| v.checked_add(anc.name.len()))
+                .and_then(|v| v.checked_add(trace.event_name(anc).len()))
                 .ok_or_else(|| Error::limit("E_OUTPUT", 0))?;
             if key_len > limit {
                 return Err(Error::limit("E_OUTPUT", 0));
@@ -278,7 +292,7 @@ pub fn to_folded(trace: &Trace<'_>, min_us: i64) -> Result<String> {
                 key.push(';');
             }
             let anc = trace.events.get(anc_idx).ok_or(Error::INTERNAL)?;
-            key.push_str(anc.name);
+            key.push_str(trace.event_name(anc));
         }
 
         if let Some(weight) = stacks.get_mut(&key) {
@@ -347,8 +361,8 @@ fn truncate_ascii_label(name: &str, max_chars: usize) -> String {
     format!("{}..", &name[..keep])
 }
 
-pub fn to_svg(trace: &Trace<'_>, opts: &SvgOptions) -> Result<String> {
-    let limit = output_limit_for_dialect(trace.dialect);
+pub fn to_svg(trace: &Trace, opts: &SvgOptions, limits: Limits) -> Result<String> {
+    let limit = limits.max_output_bytes;
     let n = trace.events.len();
     let bucket_count = n.checked_add(1).ok_or(Error::INTERNAL)?;
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); bucket_count];
@@ -359,7 +373,6 @@ pub fn to_svg(trace: &Trace<'_>, opts: &SvgOptions) -> Result<String> {
             .push(idx);
     }
 
-    // Iterative bottom-up subtree_self_sum_us using reverse preorder so children precede parents.
     let mut subtree_self: Vec<i64> = vec![0; n];
     for &idx in trace.preorder.iter().rev() {
         let ev = trace.events.get(idx).ok_or(Error::INTERNAL)?;
@@ -469,7 +482,6 @@ pub fn to_svg(trace: &Trace<'_>, opts: &SvgOptions) -> Result<String> {
         trace.totals.cached
     )?;
 
-    // Iterative top-down placement with exact cumulative weight offsets so boxes never overlap.
     let mut stack: Vec<(usize, i64)> = Vec::new();
     let mut root_offset: i64 = 0;
     let mut root_items: Vec<(usize, i64)> = Vec::with_capacity(children[0].len());
@@ -496,12 +508,13 @@ pub fn to_svg(trace: &Trace<'_>, opts: &SvgOptions) -> Result<String> {
         let box_w = x1.saturating_sub(x0);
         let depth_u32 = u32::try_from(ev.depth).map_err(|_| Error::INTERNAL)?;
         let y = header_h + depth_u32 * row_h;
-        let top_pkg = ev.name.split('.').next().unwrap_or(ev.name);
+        let ev_name = trace.event_name(ev);
+        let top_pkg = ev_name.split('.').next().unwrap_or(ev_name);
         let color = SVG_PALETTE[(fnv1a_32(top_pkg) as usize) % SVG_PALETTE.len()];
 
         if box_w > 0 {
             out.write_str("<g><title>")?;
-            xml_escape(&mut out, ev.name)?;
+            xml_escape(&mut out, ev_name)?;
             if let Some(t) = ev.timing {
                 write!(
                     out,
@@ -518,7 +531,7 @@ pub fn to_svg(trace: &Trace<'_>, opts: &SvgOptions) -> Result<String> {
             )?;
             if box_w >= 42 {
                 let max_chars = ((box_w - 8) / 7) as usize;
-                let label = truncate_ascii_label(ev.name, max_chars.max(1));
+                let label = truncate_ascii_label(ev_name, max_chars.max(1));
                 write!(
                     out,
                     r##"<text x="{}" y="{}" font-family="monospace" font-size="11" fill="#ffffff">"##,
