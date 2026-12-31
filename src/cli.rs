@@ -1,8 +1,13 @@
+use crate::diff;
 use crate::report;
 use crate::trace::{self, FormatArg};
 use crate::{Error, Result};
 use std::env;
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Take, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const FROZEN_USAGE: &str = "usage: py-import-xray report [--json] < trace\n";
@@ -12,8 +17,9 @@ py-import-xray: offline Python import-time trace analyzer
 
 Usage:
   py-import-xray --help
-  py-import-xray -h | help [report]
+  py-import-xray -h | help [report|diff]
   py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] < trace
+  py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
 
 Dialects:
   cpy314-post      Synthetic v0.1 grammar (default for report; real CPython 3.14.0
@@ -23,6 +29,12 @@ Dialects:
                    on glued 'import time:' substrings
   auto             Routes traces containing cached rows strictly to cpy314-post/1
                    (enforcing all v0.1 bounds), otherwise cpy3-importtime/1
+
+File operands:
+  diff opens only caller-supplied regular files (following caller-named symlinks to
+  regular files only; pre-open metadata + post-open (dev, ino) checks reject FIFOs,
+  devices, sockets, and directories without blocking). Trace contents never produce
+  filesystem paths.
 
 Attribution caveats:
   Failed imports emit timed rows; dynamic importlib.import_module calls omit the
@@ -49,36 +61,113 @@ Caveats:
   Observations cannot establish cause, wall time, or savings.
 ";
 
-enum Action {
-    Print(String),
-    Report { json: bool, format: FormatArg },
+const DIFF_HELP: &str = "\
+Usage:
+  py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
+
+Compares two import traces (base vs candidate) and reports self/max-inclusive
+deltas, new transitive imports with parent chains, new roots, removed imports,
+and depth shifts (schema py-import-xray-diff/1).
+
+Flags:
+  --json              Emit compact single-line JSON instead of text
+  --format <fmt>      Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --min-delta-us <N>  Filter module rows to |delta_self| >= N or |delta_max_inclusive| >= N (default 0)
+  --help, -h          Show this help text without reading stdin
+
+Operands:
+  <base> <cand>       Regular file paths (or '-' for stdin on at most one operand).
+                      Non-regular files (FIFOs, devices, sockets, directories) fail
+                      closed with E_READ (exit 5) without blocking.
+
+Caveats:
+  Observations cannot establish cause, wall time, or savings.
+";
+
+#[derive(Debug, Clone)]
+pub(crate) enum Operand {
+    Stdin,
+    File(PathBuf),
 }
 
-fn parse_args(raw_args: Vec<std::ffi::OsString>) -> Result<Action> {
-    let mut args = Vec::with_capacity(raw_args.len());
-    for raw in raw_args {
-        let s = raw.into_string().map_err(|_| Error::global(2, "E_USAGE"))?;
-        args.push(s);
+enum Action {
+    Print(String),
+    Report {
+        json: bool,
+        format: FormatArg,
+    },
+    Diff {
+        json: bool,
+        format: FormatArg,
+        min_delta_us: i64,
+        base: Operand,
+        cand: Operand,
+    },
+}
+
+fn parse_nonneg_i64(s: &str) -> Result<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::global(2, "E_USAGE"));
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        [] => Err(Error::global(2, "E_USAGE")),
-        ["--help"] => Ok(Action::Print(FROZEN_USAGE.to_owned())),
-        ["-h"] | ["help"] => Ok(Action::Print(GENERAL_HELP.to_owned())),
-        ["help", "report"] | ["report", "--help"] | ["report", "-h"] => {
-            Ok(Action::Print(REPORT_HELP.to_owned()))
+    s.parse::<i64>().map_err(|_| Error::global(2, "E_USAGE"))
+}
+
+fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
+    if raw_args.is_empty() {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    let first = raw_args[0]
+        .to_str()
+        .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+    match first {
+        "--help" => {
+            if raw_args.len() == 1 {
+                Ok(Action::Print(FROZEN_USAGE.to_owned()))
+            } else {
+                Err(Error::global(2, "E_USAGE"))
+            }
         }
-        ["report", rest @ ..] => parse_report_flags(rest),
+        "-h" => {
+            if raw_args.len() == 1 {
+                Ok(Action::Print(GENERAL_HELP.to_owned()))
+            } else {
+                Err(Error::global(2, "E_USAGE"))
+            }
+        }
+        "help" => {
+            if raw_args.len() == 1 {
+                return Ok(Action::Print(GENERAL_HELP.to_owned()));
+            }
+            if raw_args.len() == 2 {
+                let topic = raw_args[1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                return match topic {
+                    "report" => Ok(Action::Print(REPORT_HELP.to_owned())),
+                    "diff" => Ok(Action::Print(DIFF_HELP.to_owned())),
+                    _ => Err(Error::global(2, "E_USAGE")),
+                };
+            }
+            Err(Error::global(2, "E_USAGE"))
+        }
+        "report" => parse_report_flags(&raw_args[1..]),
+        "diff" => parse_diff_flags(&raw_args[1..]),
         _ => Err(Error::global(2, "E_USAGE")),
     }
 }
 
-fn parse_report_flags(rest: &[&str]) -> Result<Action> {
+fn parse_report_flags(rest: &[OsString]) -> Result<Action> {
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+        return Ok(Action::Print(REPORT_HELP.to_owned()));
+    }
     let mut json = false;
     let mut format: Option<FormatArg> = None;
     let mut i = 0;
     while i < rest.len() {
-        match rest[i] {
+        let arg = rest[i]
+            .to_str()
+            .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        match arg {
             "--json" => {
                 if json {
                     return Err(Error::global(2, "E_USAGE"));
@@ -90,8 +179,11 @@ fn parse_report_flags(rest: &[&str]) -> Result<Action> {
                 if format.is_some() || i + 1 >= rest.len() {
                     return Err(Error::global(2, "E_USAGE"));
                 }
-                let parsed = FormatArg::parse_flag(rest[i + 1])
+                let val = rest[i + 1]
+                    .to_str()
                     .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                let parsed =
+                    FormatArg::parse_flag(val).ok_or_else(|| Error::global(2, "E_USAGE"))?;
                 format = Some(parsed);
                 i += 2;
             }
@@ -102,6 +194,104 @@ fn parse_report_flags(rest: &[&str]) -> Result<Action> {
         json,
         format: format.unwrap_or(FormatArg::Cpy314Post),
     })
+}
+
+fn parse_diff_flags(rest: &[OsString]) -> Result<Action> {
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+        return Ok(Action::Print(DIFF_HELP.to_owned()));
+    }
+    let mut json = false;
+    let mut format: Option<FormatArg> = None;
+    let mut min_delta_us: Option<i64> = None;
+    let mut operands: Vec<Operand> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let raw = &rest[i];
+        if let Some(s) = raw.to_str() {
+            match s {
+                "--json" => {
+                    if json {
+                        return Err(Error::global(2, "E_USAGE"));
+                    }
+                    json = true;
+                    i += 1;
+                    continue;
+                }
+                "--format" => {
+                    if format.is_some() || i + 1 >= rest.len() {
+                        return Err(Error::global(2, "E_USAGE"));
+                    }
+                    let val = rest[i + 1]
+                        .to_str()
+                        .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                    let parsed =
+                        FormatArg::parse_flag(val).ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                    format = Some(parsed);
+                    i += 2;
+                    continue;
+                }
+                "--min-delta-us" => {
+                    if min_delta_us.is_some() || i + 1 >= rest.len() {
+                        return Err(Error::global(2, "E_USAGE"));
+                    }
+                    let val = rest[i + 1]
+                        .to_str()
+                        .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                    min_delta_us = Some(parse_nonneg_i64(val)?);
+                    i += 2;
+                    continue;
+                }
+                "-" => {
+                    operands.push(Operand::Stdin);
+                    i += 1;
+                    continue;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                _ => {}
+            }
+        }
+        operands.push(Operand::File(PathBuf::from(raw)));
+        i += 1;
+    }
+
+    if operands.len() != 2 {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    let cand = operands.pop().ok_or(Error::INTERNAL)?;
+    let base = operands.pop().ok_or(Error::INTERNAL)?;
+    if matches!((&base, &cand), (Operand::Stdin, Operand::Stdin)) {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    Ok(Action::Diff {
+        json,
+        format: format.unwrap_or(FormatArg::Auto),
+        min_delta_us: min_delta_us.unwrap_or(0),
+        base,
+        cand,
+    })
+}
+
+/// Fail-closed regular-file open policy:
+/// 1. Pre-open `fs::metadata` (follows caller-named symlinks) MUST report a regular file,
+///    rejecting FIFOs, character/block devices, sockets, and directories without calling open(2).
+/// 2. Post-open `file.metadata` MUST still report a regular file with matching `(dev, ino)`.
+/// 3. Wraps the handle in a bounded `BufReader` capped at `max_bytes + 1`.
+pub fn open_regular_file(path: &Path, max_bytes: usize) -> Result<BufReader<Take<File>>> {
+    let pre_meta = fs::metadata(path).map_err(|_| Error::global(5, "E_READ"))?;
+    if !pre_meta.file_type().is_file() {
+        return Err(Error::global(5, "E_READ"));
+    }
+    let file = File::open(path).map_err(|_| Error::global(5, "E_READ"))?;
+    let opened_meta = file.metadata().map_err(|_| Error::global(5, "E_READ"))?;
+    if !opened_meta.file_type().is_file()
+        || (opened_meta.dev(), opened_meta.ino()) != (pre_meta.dev(), pre_meta.ino())
+    {
+        return Err(Error::global(5, "E_READ"));
+    }
+    let cap = (max_bytes as u64).saturating_add(1);
+    Ok(BufReader::with_capacity(8192, file.take(cap)))
 }
 
 fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
@@ -119,6 +309,23 @@ fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
     Ok(input)
 }
 
+fn read_operand_bounded(operand: &Operand, max_bytes: usize) -> Result<Vec<u8>> {
+    match operand {
+        Operand::Stdin => read_stdin_bounded(max_bytes),
+        Operand::File(path) => {
+            let mut reader = open_regular_file(path, max_bytes)?;
+            let mut input = Vec::new();
+            reader
+                .read_to_end(&mut input)
+                .map_err(|_| Error::global(5, "E_READ"))?;
+            if input.len() > max_bytes {
+                return Err(Error::limit("E_BYTES", 0));
+            }
+            Ok(input)
+        }
+    }
+}
+
 fn run() -> Result<String> {
     let action = parse_args(env::args_os().skip(1).collect())?;
     match action {
@@ -127,6 +334,21 @@ fn run() -> Result<String> {
             let input = read_stdin_bounded(format.default_max_bytes())?;
             let trace = trace::parse_with_format(&input, format)?;
             report::render(&trace, json)
+        }
+        Action::Diff {
+            json,
+            format,
+            min_delta_us,
+            base,
+            cand,
+        } => {
+            let max_bytes = format.default_max_bytes();
+            let base_bytes = read_operand_bounded(&base, max_bytes)?;
+            let cand_bytes = read_operand_bounded(&cand, max_bytes)?;
+            let base_trace = trace::parse_with_format(&base_bytes, format)?;
+            let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
+            let diff_report = diff::compute(&base_trace, &cand_trace, min_delta_us)?;
+            diff::render(&diff_report, &cand_trace, json)
         }
     }
 }

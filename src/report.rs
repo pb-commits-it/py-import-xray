@@ -2,20 +2,36 @@ use crate::trace::{Dialect, Event, Trace};
 use crate::{Error, Result};
 use std::fmt::{self, Write};
 
-const V1_OUTPUT_LIMIT: usize = 2_097_152;
-const V2_OUTPUT_LIMIT: usize = 33_554_432;
+pub(crate) const V1_OUTPUT_LIMIT: usize = 2_097_152;
+pub(crate) const V2_OUTPUT_LIMIT: usize = 33_554_432;
 
-struct Buffer {
+pub(crate) const fn output_limit_for_dialect(dialect: Dialect) -> usize {
+    match dialect {
+        Dialect::Cpy314Post => V1_OUTPUT_LIMIT,
+        Dialect::Cpy3ImportTime => V2_OUTPUT_LIMIT,
+    }
+}
+
+pub(crate) struct Buffer {
     inner: String,
     limit: usize,
 }
 
 impl Buffer {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             inner: String::new(),
             limit,
         }
+    }
+
+    pub(crate) fn into_inner(self) -> String {
+        self.inner
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 }
 
@@ -40,7 +56,7 @@ impl From<fmt::Error> for Error {
     }
 }
 
-fn json_escape(out: &mut Buffer, s: &str) -> fmt::Result {
+pub(crate) fn json_escape(out: &mut Buffer, s: &str) -> fmt::Result {
     for ch in s.chars() {
         match ch {
             '"' => out.write_str("\\\"")?,
@@ -57,7 +73,7 @@ fn json_escape(out: &mut Buffer, s: &str) -> fmt::Result {
     Ok(())
 }
 
-fn number(value: Option<impl ToString>, absent: &str) -> String {
+pub(crate) fn number(value: Option<impl ToString>, absent: &str) -> String {
     value.map_or_else(|| absent.to_owned(), |n| n.to_string())
 }
 
@@ -192,15 +208,11 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
 }
 
 pub fn render(trace: &Trace<'_>, as_json: bool) -> Result<String> {
-    let limit = match trace.dialect {
-        Dialect::Cpy314Post => V1_OUTPUT_LIMIT,
-        Dialect::Cpy3ImportTime => V2_OUTPUT_LIMIT,
-    };
-    let mut out = Buffer::new(limit);
+    let mut out = Buffer::new(output_limit_for_dialect(trace.dialect));
     if as_json {
         json(&mut out, trace)?;
     } else {
         text(&mut out, trace)?;
     }
-    Ok(out.inner)
+    Ok(out.into_inner())
 }
