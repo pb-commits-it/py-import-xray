@@ -1,3 +1,4 @@
+use crate::analyze;
 use crate::diff;
 use crate::report;
 use crate::trace::{self, FormatArg};
@@ -17,9 +18,10 @@ py-import-xray: offline Python import-time trace analyzer
 
 Usage:
   py-import-xray --help
-  py-import-xray -h | help [report|diff]
+  py-import-xray -h | help [report|diff|analyze]
   py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] < trace
   py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
+  py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] < trace
 
 Dialects:
   cpy314-post      Synthetic v0.1 grammar (default for report; real CPython 3.14.0
@@ -84,6 +86,29 @@ Caveats:
   Observations cannot establish cause, wall time, or savings.
 ";
 
+const ANALYZE_HELP: &str = "\
+Usage:
+  py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] < trace
+
+Extracts the heaviest inclusive descent chain (heaviest_chain), top-level package
+self-time rollups, and import anomaly diagnostics (schema py-import-xray-analyze/1).
+
+Flags:
+  --json            Emit compact single-line JSON instead of text
+  --format <fmt>    Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --top <N>         Limit package rollup table to top N packages (N >= 1)
+  --help, -h        Show this help text without reading stdin
+
+Caveats:
+  critical_path remains unknown in all outputs. Single-threaded imports execute
+  sequentially, so every timed import contributes to wall time, not only
+  heaviest_chain. Failed imports emit timed rows (so duplicate_timed_import often
+  indicates retried failures or interleaved streams); importlib.import_module omits
+  the parent row; forked children share stderr; multi-threaded execution and
+  LazyLoader can skew attribution.
+  Observations cannot establish cause, wall time, or savings.
+";
+
 #[derive(Debug, Clone)]
 pub(crate) enum Operand {
     Stdin,
@@ -103,6 +128,11 @@ enum Action {
         base: Operand,
         cand: Operand,
     },
+    Analyze {
+        json: bool,
+        format: FormatArg,
+        top: Option<usize>,
+    },
 }
 
 fn parse_nonneg_i64(s: &str) -> Result<i64> {
@@ -110,6 +140,19 @@ fn parse_nonneg_i64(s: &str) -> Result<i64> {
         return Err(Error::global(2, "E_USAGE"));
     }
     s.parse::<i64>().map_err(|_| Error::global(2, "E_USAGE"))
+}
+
+fn parse_pos_usize(s: &str) -> Result<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    let val = s
+        .parse::<usize>()
+        .map_err(|_| Error::global(2, "E_USAGE"))?;
+    if val == 0 {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    Ok(val)
 }
 
 fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
@@ -145,6 +188,7 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
                 return match topic {
                     "report" => Ok(Action::Print(REPORT_HELP.to_owned())),
                     "diff" => Ok(Action::Print(DIFF_HELP.to_owned())),
+                    "analyze" => Ok(Action::Print(ANALYZE_HELP.to_owned())),
                     _ => Err(Error::global(2, "E_USAGE")),
                 };
             }
@@ -152,6 +196,7 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
         }
         "report" => parse_report_flags(&raw_args[1..]),
         "diff" => parse_diff_flags(&raw_args[1..]),
+        "analyze" => parse_analyze_flags(&raw_args[1..]),
         _ => Err(Error::global(2, "E_USAGE")),
     }
 }
@@ -273,6 +318,58 @@ fn parse_diff_flags(rest: &[OsString]) -> Result<Action> {
     })
 }
 
+fn parse_analyze_flags(rest: &[OsString]) -> Result<Action> {
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+        return Ok(Action::Print(ANALYZE_HELP.to_owned()));
+    }
+    let mut json = false;
+    let mut format: Option<FormatArg> = None;
+    let mut top: Option<usize> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i]
+            .to_str()
+            .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        match arg {
+            "--json" => {
+                if json {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                json = true;
+                i += 1;
+            }
+            "--format" => {
+                if format.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                let parsed =
+                    FormatArg::parse_flag(val).ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                format = Some(parsed);
+                i += 2;
+            }
+            "--top" => {
+                if top.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                top = Some(parse_pos_usize(val)?);
+                i += 2;
+            }
+            _ => return Err(Error::global(2, "E_USAGE")),
+        }
+    }
+    Ok(Action::Analyze {
+        json,
+        format: format.unwrap_or(FormatArg::Auto),
+        top,
+    })
+}
+
 /// Fail-closed regular-file open policy:
 /// 1. Pre-open `fs::metadata` (follows caller-named symlinks) MUST report a regular file,
 ///    rejecting FIFOs, character/block devices, sockets, and directories without calling open(2).
@@ -349,6 +446,12 @@ fn run() -> Result<String> {
             let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
             let diff_report = diff::compute(&base_trace, &cand_trace, min_delta_us)?;
             diff::render(&diff_report, &cand_trace, json)
+        }
+        Action::Analyze { json, format, top } => {
+            let input = read_stdin_bounded(format.default_max_bytes())?;
+            let trace = trace::parse_with_format(&input, format)?;
+            let analysis = analyze::analyze(&trace, top)?;
+            analyze::render(&analysis, json)
         }
     }
 }

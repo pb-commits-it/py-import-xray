@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod analyze;
 pub mod cli;
 pub mod diff;
 pub mod report;
