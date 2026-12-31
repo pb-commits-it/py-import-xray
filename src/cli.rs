@@ -1,5 +1,7 @@
 use crate::analyze;
+use crate::check::{self, CheckConfig};
 use crate::diff;
+use crate::export::{self, SarifOptions, SvgOptions};
 use crate::report;
 use crate::trace::{self, FormatArg};
 use crate::{Error, Result};
@@ -18,10 +20,12 @@ py-import-xray: offline Python import-time trace analyzer
 
 Usage:
   py-import-xray --help
-  py-import-xray -h | help [report|diff|analyze]
+  py-import-xray -h | help [report|diff|analyze|check|export]
   py-import-xray report [--json] [--format <cpy314-post|cpy3-importtime|auto>] < trace
   py-import-xray diff [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--min-delta-us <N>] <base> <cand>
   py-import-xray analyze [--json] [--format <auto|cpy3-importtime|cpy314-post>] [--top <N>] < trace
+  py-import-xray check [--json] [--format <fmt>] [--base <p> --cand <p>] [BUDGET_FLAGS]
+  py-import-xray export --to <sarif|flamegraph-folded|svg> [--format <fmt>] [EXPORT_FLAGS]
 
 Dialects:
   cpy314-post      Synthetic v0.1 grammar (default for report; real CPython 3.14.0
@@ -33,10 +37,10 @@ Dialects:
                    (enforcing all v0.1 bounds), otherwise cpy3-importtime/1
 
 File operands:
-  diff opens only caller-supplied regular files (following caller-named symlinks to
-  regular files only; pre-open metadata + post-open (dev, ino) checks reject FIFOs,
-  devices, sockets, and directories without blocking). Trace contents never produce
-  filesystem paths.
+  diff and paired check/export open only caller-supplied regular files (following
+  caller-named symlinks to regular files only; pre-open metadata + post-open
+  (dev, ino) checks reject FIFOs, devices, sockets, and directories without
+  blocking). Trace contents never produce filesystem paths.
 
 Attribution caveats:
   Failed imports emit timed rows; dynamic importlib.import_module calls omit the
@@ -109,10 +113,86 @@ Caveats:
   Observations cannot establish cause, wall time, or savings.
 ";
 
+const CHECK_HELP: &str = "\
+Usage:
+  py-import-xray check [--json] [--format <fmt>] [--max-total-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate] < trace
+  py-import-xray check [--json] [--format <fmt>] --base <path> --cand <path> [--max-total-us <N>] [--max-regression-us <N>] [--max-module-self-us <N>] [--fail-on-duplicate]
+
+Evaluates deterministic import-time budget rules (schema py-import-xray-check/1).
+Exits 0 when all budgets pass, 1 when any budget fails (with empty stderr), and
+2/3/4/5 on usage, format, limit, or I/O errors.
+
+Flags:
+  --json                    Emit compact single-line JSON verdict
+  --format <fmt>            Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --base <path|->           Baseline trace file for paired mode (requires --cand)
+  --cand <path|->           Candidate trace file for paired mode (requires --base)
+  --max-total-us <N>        Fail if observed total exceeds N us
+  --max-regression-us <N>   Fail if cand_total - base_total exceeds N us (paired only)
+  --max-module-self-us <N>  Fail if any module's summed self time exceeds N us
+  --fail-on-duplicate       Fail if any module has duplicate timed imports
+  --help, -h                Show this help text without reading stdin
+
+Caveats:
+  Observations cannot establish cause, wall time, or savings.
+";
+
+const EXPORT_HELP: &str = "\
+Usage:
+  py-import-xray export --to sarif [--format <fmt>] [--artifact-uri <relpath>] [--max-total-us <N>] [--max-module-self-us <N>] [--base <p> --cand <p> [--max-regression-us <N>]]
+  py-import-xray export --to flamegraph-folded [--format <fmt>] [--min-us <N>] < trace
+  py-import-xray export --to svg [--format <fmt>] [--title <text>] [--width <px>] [--min-us <N>] < trace
+
+Exports a trace as OASIS SARIF 2.1.0 JSON, Brendan Gregg folded stacks, or a
+pure-ASCII SVG icicle chart.
+
+Flags:
+  --to <target>             Export format: sarif, flamegraph-folded, or svg (required)
+  --format <fmt>            Input dialect: auto (default), cpy3-importtime, or cpy314-post
+  --artifact-uri <relpath>  Relative path [A-Za-z0-9._~/-] (no leading '/', no '..') for SARIF physicalLocation
+  --max-total-us <N>        Emit SARIF XRAY005 when total exceeds N us (sarif only)
+  --max-module-self-us <N>  Emit SARIF XRAY006 when module self sum exceeds N us (sarif only)
+  --base <p> --cand <p>     Paired SARIF mode (does not read stdin unless '-' is passed)
+  --max-regression-us <N>   Emit SARIF XRAY007 when cand - base exceeds N us (paired sarif only)
+  --min-us <N>              Minimum duration threshold in us (default 1; folded/svg only)
+  --title <text>            Printable ASCII title (1..=120 bytes; svg only)
+  --width <px>              SVG width in pixels (320..=4096, default 1200; svg only)
+  --help, -h                Show this help text without reading stdin
+
+Caveats:
+  Observations cannot establish cause, wall time, or savings.
+";
+
 #[derive(Debug, Clone)]
 pub(crate) enum Operand {
     Stdin,
     File(PathBuf),
+}
+
+impl Operand {
+    fn from_os(raw: &OsString) -> Self {
+        if raw == "-" {
+            Self::Stdin
+        } else {
+            Self::File(PathBuf::from(raw))
+        }
+    }
+}
+
+enum ExportAction {
+    Sarif {
+        format: FormatArg,
+        pair: Option<(Operand, Operand)>,
+        opts: SarifOptions,
+    },
+    Folded {
+        format: FormatArg,
+        min_us: i64,
+    },
+    Svg {
+        format: FormatArg,
+        opts: SvgOptions,
+    },
 }
 
 enum Action {
@@ -133,6 +213,18 @@ enum Action {
         format: FormatArg,
         top: Option<usize>,
     },
+    Check {
+        json: bool,
+        format: FormatArg,
+        pair: Option<(Operand, Operand)>,
+        config: CheckConfig,
+    },
+    Export(ExportAction),
+}
+
+struct RunOutput {
+    exit_code: u8,
+    stdout: String,
 }
 
 fn parse_nonneg_i64(s: &str) -> Result<i64> {
@@ -150,6 +242,17 @@ fn parse_pos_usize(s: &str) -> Result<usize> {
         .parse::<usize>()
         .map_err(|_| Error::global(2, "E_USAGE"))?;
     if val == 0 {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    Ok(val)
+}
+
+fn parse_svg_width(s: &str) -> Result<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    let val = s.parse::<u32>().map_err(|_| Error::global(2, "E_USAGE"))?;
+    if !(320..=4096).contains(&val) {
         return Err(Error::global(2, "E_USAGE"));
     }
     Ok(val)
@@ -189,6 +292,8 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
                     "report" => Ok(Action::Print(REPORT_HELP.to_owned())),
                     "diff" => Ok(Action::Print(DIFF_HELP.to_owned())),
                     "analyze" => Ok(Action::Print(ANALYZE_HELP.to_owned())),
+                    "check" => Ok(Action::Print(CHECK_HELP.to_owned())),
+                    "export" => Ok(Action::Print(EXPORT_HELP.to_owned())),
                     _ => Err(Error::global(2, "E_USAGE")),
                 };
             }
@@ -197,6 +302,8 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Action> {
         "report" => parse_report_flags(&raw_args[1..]),
         "diff" => parse_diff_flags(&raw_args[1..]),
         "analyze" => parse_analyze_flags(&raw_args[1..]),
+        "check" => parse_check_flags(&raw_args[1..]),
+        "export" => parse_export_flags(&raw_args[1..]),
         _ => Err(Error::global(2, "E_USAGE")),
     }
 }
@@ -370,6 +477,338 @@ fn parse_analyze_flags(rest: &[OsString]) -> Result<Action> {
     })
 }
 
+fn validate_pair(
+    base: Option<Operand>,
+    cand: Option<Operand>,
+) -> Result<Option<(Operand, Operand)>> {
+    match (base, cand) {
+        (None, None) => Ok(None),
+        (Some(b), Some(c)) => {
+            if matches!((&b, &c), (Operand::Stdin, Operand::Stdin)) {
+                return Err(Error::global(2, "E_USAGE"));
+            }
+            Ok(Some((b, c)))
+        }
+        _ => Err(Error::global(2, "E_USAGE")),
+    }
+}
+
+fn parse_check_flags(rest: &[OsString]) -> Result<Action> {
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+        return Ok(Action::Print(CHECK_HELP.to_owned()));
+    }
+    let mut json = false;
+    let mut format: Option<FormatArg> = None;
+    let mut base: Option<Operand> = None;
+    let mut cand: Option<Operand> = None;
+    let mut config = CheckConfig::default();
+
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i]
+            .to_str()
+            .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        match arg {
+            "--json" => {
+                if json {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                json = true;
+                i += 1;
+            }
+            "--format" => {
+                if format.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                format =
+                    Some(FormatArg::parse_flag(val).ok_or_else(|| Error::global(2, "E_USAGE"))?);
+                i += 2;
+            }
+            "--base" => {
+                if base.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                base = Some(Operand::from_os(&rest[i + 1]));
+                i += 2;
+            }
+            "--cand" => {
+                if cand.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                cand = Some(Operand::from_os(&rest[i + 1]));
+                i += 2;
+            }
+            "--max-total-us" => {
+                if config.max_total_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                config.max_total_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--max-regression-us" => {
+                if config.max_regression_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                config.max_regression_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--max-module-self-us" => {
+                if config.max_module_self_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                config.max_module_self_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--fail-on-duplicate" => {
+                if config.fail_on_duplicate {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                config.fail_on_duplicate = true;
+                i += 1;
+            }
+            _ => return Err(Error::global(2, "E_USAGE")),
+        }
+    }
+
+    let pair = validate_pair(base, cand)?;
+    if !config.has_any_rule() {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+    if config.max_regression_us.is_some() && pair.is_none() {
+        return Err(Error::global(2, "E_USAGE"));
+    }
+
+    Ok(Action::Check {
+        json,
+        format: format.unwrap_or(FormatArg::Auto),
+        pair,
+        config,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportTarget {
+    Sarif,
+    Folded,
+    Svg,
+}
+
+fn parse_export_flags(rest: &[OsString]) -> Result<Action> {
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+        return Ok(Action::Print(EXPORT_HELP.to_owned()));
+    }
+    let mut target: Option<ExportTarget> = None;
+    let mut format: Option<FormatArg> = None;
+    let mut artifact_uri: Option<String> = None;
+    let mut max_total_us: Option<i64> = None;
+    let mut max_module_self_us: Option<i64> = None;
+    let mut max_regression_us: Option<i64> = None;
+    let mut base: Option<Operand> = None;
+    let mut cand: Option<Operand> = None;
+    let mut min_us: Option<i64> = None;
+    let mut title: Option<String> = None;
+    let mut width: Option<u32> = None;
+
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i]
+            .to_str()
+            .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+        match arg {
+            "--to" => {
+                if target.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                target = Some(match val {
+                    "sarif" => ExportTarget::Sarif,
+                    "flamegraph-folded" => ExportTarget::Folded,
+                    "svg" => ExportTarget::Svg,
+                    _ => return Err(Error::global(2, "E_USAGE")),
+                });
+                i += 2;
+            }
+            "--format" => {
+                if format.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                format =
+                    Some(FormatArg::parse_flag(val).ok_or_else(|| Error::global(2, "E_USAGE"))?);
+                i += 2;
+            }
+            "--artifact-uri" => {
+                if artifact_uri.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                if !export::validate_artifact_uri(val) {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                artifact_uri = Some(val.to_owned());
+                i += 2;
+            }
+            "--max-total-us" => {
+                if max_total_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                max_total_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--max-module-self-us" => {
+                if max_module_self_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                max_module_self_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--max-regression-us" => {
+                if max_regression_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                max_regression_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--base" => {
+                if base.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                base = Some(Operand::from_os(&rest[i + 1]));
+                i += 2;
+            }
+            "--cand" => {
+                if cand.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                cand = Some(Operand::from_os(&rest[i + 1]));
+                i += 2;
+            }
+            "--min-us" => {
+                if min_us.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                min_us = Some(parse_nonneg_i64(val)?);
+                i += 2;
+            }
+            "--title" => {
+                if title.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                if !export::validate_svg_title(val) {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                title = Some(val.to_owned());
+                i += 2;
+            }
+            "--width" => {
+                if width.is_some() || i + 1 >= rest.len() {
+                    return Err(Error::global(2, "E_USAGE"));
+                }
+                let val = rest[i + 1]
+                    .to_str()
+                    .ok_or_else(|| Error::global(2, "E_USAGE"))?;
+                width = Some(parse_svg_width(val)?);
+                i += 2;
+            }
+            _ => return Err(Error::global(2, "E_USAGE")),
+        }
+    }
+
+    let target = target.ok_or_else(|| Error::global(2, "E_USAGE"))?;
+    let format = format.unwrap_or(FormatArg::Auto);
+
+    match target {
+        ExportTarget::Sarif => {
+            if min_us.is_some() || title.is_some() || width.is_some() {
+                return Err(Error::global(2, "E_USAGE"));
+            }
+            let pair = validate_pair(base, cand)?;
+            if max_regression_us.is_some() && pair.is_none() {
+                return Err(Error::global(2, "E_USAGE"));
+            }
+            Ok(Action::Export(ExportAction::Sarif {
+                format,
+                pair,
+                opts: SarifOptions {
+                    artifact_uri,
+                    max_total_us,
+                    max_module_self_us,
+                    max_regression_us,
+                },
+            }))
+        }
+        ExportTarget::Folded => {
+            if artifact_uri.is_some()
+                || max_total_us.is_some()
+                || max_module_self_us.is_some()
+                || max_regression_us.is_some()
+                || base.is_some()
+                || cand.is_some()
+                || title.is_some()
+                || width.is_some()
+            {
+                return Err(Error::global(2, "E_USAGE"));
+            }
+            Ok(Action::Export(ExportAction::Folded {
+                format,
+                min_us: min_us.unwrap_or(1),
+            }))
+        }
+        ExportTarget::Svg => {
+            if artifact_uri.is_some()
+                || max_total_us.is_some()
+                || max_module_self_us.is_some()
+                || max_regression_us.is_some()
+                || base.is_some()
+                || cand.is_some()
+            {
+                return Err(Error::global(2, "E_USAGE"));
+            }
+            Ok(Action::Export(ExportAction::Svg {
+                format,
+                opts: SvgOptions {
+                    title: title.unwrap_or_else(|| "py-import-xray import icicle".to_owned()),
+                    width: width.unwrap_or(1200),
+                    min_us: min_us.unwrap_or(1),
+                },
+            }))
+        }
+    }
+}
+
 /// Fail-closed regular-file open policy:
 /// 1. Pre-open `fs::metadata` (follows caller-named symlinks) MUST report a regular file,
 ///    rejecting FIFOs, character/block devices, sockets, and directories without calling open(2).
@@ -423,14 +862,21 @@ fn read_operand_bounded(operand: &Operand, max_bytes: usize) -> Result<Vec<u8>> 
     }
 }
 
-fn run() -> Result<String> {
+fn run() -> Result<RunOutput> {
     let action = parse_args(env::args_os().skip(1).collect())?;
     match action {
-        Action::Print(text) => Ok(text),
+        Action::Print(stdout) => Ok(RunOutput {
+            exit_code: 0,
+            stdout,
+        }),
         Action::Report { json, format } => {
             let input = read_stdin_bounded(format.default_max_bytes())?;
             let trace = trace::parse_with_format(&input, format)?;
-            report::render(&trace, json)
+            let stdout = report::render(&trace, json)?;
+            Ok(RunOutput {
+                exit_code: 0,
+                stdout,
+            })
         }
         Action::Diff {
             json,
@@ -445,14 +891,88 @@ fn run() -> Result<String> {
             let base_trace = trace::parse_with_format(&base_bytes, format)?;
             let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
             let diff_report = diff::compute(&base_trace, &cand_trace, min_delta_us)?;
-            diff::render(&diff_report, &cand_trace, json)
+            let stdout = diff::render(&diff_report, &cand_trace, json)?;
+            Ok(RunOutput {
+                exit_code: 0,
+                stdout,
+            })
         }
         Action::Analyze { json, format, top } => {
             let input = read_stdin_bounded(format.default_max_bytes())?;
             let trace = trace::parse_with_format(&input, format)?;
             let analysis = analyze::analyze(&trace, top)?;
-            analyze::render(&analysis, json)
+            let stdout = analyze::render(&analysis, json)?;
+            Ok(RunOutput {
+                exit_code: 0,
+                stdout,
+            })
         }
+        Action::Check {
+            json,
+            format,
+            pair,
+            config,
+        } => {
+            let max_bytes = format.default_max_bytes();
+            let outcome = match pair {
+                Some((base_op, cand_op)) => {
+                    let base_bytes = read_operand_bounded(&base_op, max_bytes)?;
+                    let cand_bytes = read_operand_bounded(&cand_op, max_bytes)?;
+                    let base_trace = trace::parse_with_format(&base_bytes, format)?;
+                    let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
+                    check::check(Some(&base_trace), &cand_trace, config)?
+                }
+                None => {
+                    let input = read_stdin_bounded(max_bytes)?;
+                    let trace = trace::parse_with_format(&input, format)?;
+                    check::check(None, &trace, config)?
+                }
+            };
+            let exit_code = if outcome.passed { 0 } else { 1 };
+            let stdout = check::render(&outcome, json)?;
+            Ok(RunOutput { exit_code, stdout })
+        }
+        Action::Export(export_action) => match export_action {
+            ExportAction::Sarif { format, pair, opts } => {
+                let max_bytes = format.default_max_bytes();
+                let stdout = match pair {
+                    Some((base_op, cand_op)) => {
+                        let base_bytes = read_operand_bounded(&base_op, max_bytes)?;
+                        let cand_bytes = read_operand_bounded(&cand_op, max_bytes)?;
+                        let base_trace = trace::parse_with_format(&base_bytes, format)?;
+                        let cand_trace = trace::parse_with_format(&cand_bytes, format)?;
+                        export::to_sarif(Some(&base_trace), &cand_trace, &opts)?
+                    }
+                    None => {
+                        let input = read_stdin_bounded(max_bytes)?;
+                        let trace = trace::parse_with_format(&input, format)?;
+                        export::to_sarif(None, &trace, &opts)?
+                    }
+                };
+                Ok(RunOutput {
+                    exit_code: 0,
+                    stdout,
+                })
+            }
+            ExportAction::Folded { format, min_us } => {
+                let input = read_stdin_bounded(format.default_max_bytes())?;
+                let trace = trace::parse_with_format(&input, format)?;
+                let stdout = export::to_folded(&trace, min_us)?;
+                Ok(RunOutput {
+                    exit_code: 0,
+                    stdout,
+                })
+            }
+            ExportAction::Svg { format, opts } => {
+                let input = read_stdin_bounded(format.default_max_bytes())?;
+                let trace = trace::parse_with_format(&input, format)?;
+                let stdout = export::to_svg(&trace, &opts)?;
+                Ok(RunOutput {
+                    exit_code: 0,
+                    stdout,
+                })
+            }
+        },
     }
 }
 
@@ -468,12 +988,16 @@ fn send(mut stream: impl Write, bytes: &[u8]) -> io::Result<()> {
 
 pub fn main_entry() -> ExitCode {
     let result = run().and_then(|output| {
-        send(io::stdout().lock(), output.as_bytes()).map_err(|_| Error::global(5, "E_WRITE"))
+        send(io::stdout().lock(), output.stdout.as_bytes())
+            .map_err(|_| Error::global(5, "E_WRITE"))?;
+        Ok(output.exit_code)
     });
-    if let Err(err) = result {
-        let message = format!("error {} line={}\n", err.code, err.line);
-        let _ = send(io::stderr().lock(), message.as_bytes());
-        return ExitCode::from(err.status);
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            let message = format!("error {} line={}\n", err.code, err.line);
+            let _ = send(io::stderr().lock(), message.as_bytes());
+            ExitCode::from(err.status)
+        }
     }
-    ExitCode::SUCCESS
 }

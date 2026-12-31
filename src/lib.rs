@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod analyze;
+pub mod check;
 pub mod cli;
 pub mod diff;
+pub mod export;
 pub mod report;
 pub mod trace;
 
