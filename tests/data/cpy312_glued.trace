@@ -1,0 +1,36 @@
+import time: self [us] | cumulative | imported package
+import time:       112 |        112 |   _io
+import time:        14 |         14 |   marshal
+import time:       115 |        115 |   posix
+import time:       128 |        368 | _frozen_importlib_external
+import time:        34 |         34 |   time
+import time:        41 |         75 | zipimport
+import time:        18 |         18 |     _codecs
+import time:       115 |        132 |   codecs
+import time:       172 |        172 |   encodings.aliases
+import time:       211 |        515 | encodings
+import time:        74 |         74 | encodings.utf_8
+import time:        41 |         41 | _signal
+import time:        12 |         12 |     _abc
+import time:        47 |         58 |   abc
+import time:        61 |        118 | io
+import time:        17 |         17 |       _stat
+import time:        21 |         37 |     stat
+import time:       339 |        339 |     _collections_abc
+import time:        19 |         19 |       genericpath
+import time:        24 |         43 |     posixpath
+import time:       159 |        577 |   os
+import time:        57 |         57 |         itertools
+import time:        43 |         43 |         keyword
+import time:        26 |         26 |           _operator
+import time:        96 |        122 |         operator
+import time:        61 |         61 |         reprlib
+import time:        22 |         22 |         _collections
+import time:       379 |        681 |       collections
+WARN: partialimport time:       166 |        166 |         types
+import time:        20 |         20 |       _functools
+import time:       226 |       1025 |     functools
+import time:        75 |         75 |     _weakrefset
+import time:       307 |       1406 |   threading
+import time:       196 |       2177 | sysconfig
+import time:       277 |        277 | _sysconfigdata__x86_64-linux-gnu

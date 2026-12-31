@@ -1,23 +1,35 @@
-use crate::trace::{Event, Trace};
+use crate::trace::{Dialect, Event, Trace};
 use crate::{Error, Result};
 use std::fmt::{self, Write};
 
-const OUTPUT_LIMIT: usize = 2_097_152;
+const V1_OUTPUT_LIMIT: usize = 2_097_152;
+const V2_OUTPUT_LIMIT: usize = 33_554_432;
 
-#[derive(Default)]
-struct Buffer(String);
+struct Buffer {
+    inner: String,
+    limit: usize,
+}
+
+impl Buffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: String::new(),
+            limit,
+        }
+    }
+}
 
 impl Write for Buffer {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if self
-            .0
+            .inner
             .len()
             .checked_add(s.len())
-            .is_none_or(|n| n > OUTPUT_LIMIT)
+            .is_none_or(|n| n > self.limit)
         {
             return Err(fmt::Error);
         }
-        self.0.push_str(s);
+        self.inner.push_str(s);
         Ok(())
     }
 }
@@ -26,6 +38,23 @@ impl From<fmt::Error> for Error {
     fn from(_: fmt::Error) -> Self {
         Error::limit("E_OUTPUT", 0)
     }
+}
+
+fn json_escape(out: &mut Buffer, s: &str) -> fmt::Result {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\x08' => out.write_str("\\b")?,
+            '\x0c' => out.write_str("\\f")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c => out.write_char(c)?,
+        }
+    }
+    Ok(())
 }
 
 fn number(value: Option<impl ToString>, absent: &str) -> String {
@@ -42,20 +71,33 @@ fn kind(e: &Event<'_>) -> &'static str {
 
 fn text(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
     let totals = &trace.totals;
-    writeln!(out, "py-import-xray/1 cpy314-post/1 us")?;
+    writeln!(out, "py-import-xray/1 {} us", trace.dialect.as_str())?;
     writeln!(
         out,
         "process_us=unknown coverage=unknown critical_path=unknown"
     )?;
-    writeln!(
-        out,
-        "timed={} cached={} self_sum_us={} root_inclusive_sum_us={} gap_rows={}",
-        totals.timed,
-        totals.cached,
-        number(totals.self_sum_us, "-"),
-        number(trace.root_sum_us, "-"),
-        trace.gap_rows
-    )?;
+    if trace.dialect == Dialect::Cpy314Post {
+        writeln!(
+            out,
+            "timed={} cached={} self_sum_us={} root_inclusive_sum_us={} gap_rows={}",
+            totals.timed,
+            totals.cached,
+            number(totals.self_sum_us, "-"),
+            number(trace.root_sum_us, "-"),
+            trace.gap_rows
+        )?;
+    } else {
+        writeln!(
+            out,
+            "timed={} cached={} self_sum_us={} root_inclusive_sum_us={} gap_rows={} noise_lines_skipped={}",
+            totals.timed,
+            totals.cached,
+            number(totals.self_sum_us, "-"),
+            number(trace.root_sum_us, "-"),
+            trace.gap_rows,
+            trace.noise_lines_skipped
+        )?;
+    }
     writeln!(out, "id kind self inclusive gap tree")?;
     for &index in &trace.preorder {
         let e = trace.events.get(index).ok_or(Error::INTERNAL)?;
@@ -83,33 +125,43 @@ fn text(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
     Ok(())
 }
 
-// Only validated identifiers vary inside JSON strings. The grammar excludes
-// quotes, backslashes and control bytes; the field order is part of v1.
 fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
     let totals = &trace.totals;
-    out.write_str(r#"{"schema":"py-import-xray/1","dialect":"cpy314-post/1","process_us":null,"coverage":"unknown","critical_path":null,"#)?;
     write!(
         out,
-        r#""timed":{},"cached":{},"self_sum_us":{},"root_inclusive_sum_us":{},"gap_rows":{},"events":["#,
+        r#"{{"schema":"py-import-xray/1","dialect":"{}","process_us":null,"coverage":"unknown","critical_path":null,"#,
+        trace.dialect.as_str()
+    )?;
+    write!(
+        out,
+        r#""timed":{},"cached":{},"self_sum_us":{},"root_inclusive_sum_us":{},"gap_rows":{}"#,
         totals.timed,
         totals.cached,
         number(totals.self_sum_us, "null"),
         number(trace.root_sum_us, "null"),
         trace.gap_rows
     )?;
+    if trace.dialect == Dialect::Cpy3ImportTime {
+        write!(
+            out,
+            r#","noise_lines_skipped":{}"#,
+            trace.noise_lines_skipped
+        )?;
+    }
+    out.write_str(r#","events":["#)?;
     for (i, e) in trace.events.iter().enumerate() {
         if i != 0 {
             out.write_char(',')?;
         }
         write!(
             out,
-            r#"{{"id":{},"parent":{},"depth":{},"name":"{}","kind":"{}","#,
+            r#"{{"id":{},"parent":{},"depth":{},"name":""#,
             e.id,
             number(e.parent, "null"),
-            e.depth,
-            e.name,
-            kind(e)
+            e.depth
         )?;
+        json_escape(out, e.name)?;
+        write!(out, r#"","kind":"{}","#, kind(e))?;
         if let Some(t) = e.timing {
             write!(
                 out,
@@ -125,9 +177,11 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
         if i != 0 {
             out.write_char(',')?;
         }
+        out.write_str(r#"{"name":""#)?;
+        json_escape(out, name)?;
         write!(
             out,
-            r#"{{"name":"{name}","timed":{},"cached":{},"self_sum_us":{}}}"#,
+            r#"","timed":{},"cached":{},"self_sum_us":{}}}"#,
             group.timed,
             group.cached,
             number(group.self_sum_us, "null")
@@ -138,11 +192,15 @@ fn json(out: &mut Buffer, trace: &Trace<'_>) -> Result<()> {
 }
 
 pub fn render(trace: &Trace<'_>, as_json: bool) -> Result<String> {
-    let mut out = Buffer::default();
+    let limit = match trace.dialect {
+        Dialect::Cpy314Post => V1_OUTPUT_LIMIT,
+        Dialect::Cpy3ImportTime => V2_OUTPUT_LIMIT,
+    };
+    let mut out = Buffer::new(limit);
     if as_json {
         json(&mut out, trace)?;
     } else {
         text(&mut out, trace)?;
     }
-    Ok(out.0)
+    Ok(out.inner)
 }
